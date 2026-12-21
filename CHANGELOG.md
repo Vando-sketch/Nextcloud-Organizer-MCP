@@ -7,6 +7,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-21
+
 ### Added
 
 - Read-only Nextcloud Files tools `list_files`, `read_file` (UTF-8 text) and
@@ -803,7 +805,8 @@ High-level summary of the work packages from the initial code review:
   read-only `RRULE` surfacing; CalDAV rate-limit backoff; scheduled
   integration-test workflow.
 
-[Unreleased]: https://github.com/Vando-sketch/nextcloud-organizer-mcp/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/Vando-sketch/nextcloud-organizer-mcp/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/Vando-sketch/nextcloud-organizer-mcp/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/Vando-sketch/nextcloud-organizer-mcp/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/Vando-sketch/nextcloud-organizer-mcp/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/Vando-sketch/nextcloud-organizer-mcp/compare/v0.1.1...v0.2.0
