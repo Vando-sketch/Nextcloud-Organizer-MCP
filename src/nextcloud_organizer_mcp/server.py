@@ -8,20 +8,24 @@
 import functools
 import inspect
 import logging
+import sys
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Any
 from urllib.parse import urlparse
 
 import anyio.to_thread
+import fastmcp
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
+from starlette.routing import Route
 
 from . import event_mapping, mapping, notes_mapping
 from .caldav_client import CalDavService
 from .config import Settings, is_local_hostname
 from .errors import TaskMcpError
+from .files_client import FilesService
 from .notes_client import NotesService
 from .personal_auth import PersonalAuthProvider
 
@@ -230,17 +234,10 @@ async def _call_notes(coro: Any) -> Any:
         raise ToolError("An unexpected internal error occurred.") from exc
 
 
-def build_server(
-    settings: Settings,
-    service: CalDavService | None = None,
-    notes_service: NotesService | None = None,
-) -> FastMCP:
-    """Construct the FastMCP server with OAuth 2.1 auth and all task tools registered.
-
-    `service`/`notes_service` can be injected for testing; default to a real
-    CalDavService/NotesService built from `settings`.
-    """
-    mapping.set_default_timezone(settings.default_timezone)
+def _build_auth(settings: Settings) -> PersonalAuthProvider | None:
+    """OAuth provider for the HTTP transport; `None` on stdio, which has no endpoint to protect."""
+    if settings.transport == "stdio":
+        return None
     allowed_redirect_domains = settings.oauth_allowed_redirect_domains
     if allowed_redirect_domains is None and not is_local_hostname(
         urlparse(settings.public_base_url).hostname
@@ -255,7 +252,7 @@ def build_server(
         # MCP_OAUTH_ALLOWED_REDIRECT_DOMAINS themselves. (D9)
         allowed_redirect_domains = ["claude.ai", "claude.com"]
 
-    auth = PersonalAuthProvider(
+    return PersonalAuthProvider(
         base_url=settings.public_base_url,
         password=settings.oauth_password,
         allowed_redirect_domains=allowed_redirect_domains,
@@ -263,7 +260,48 @@ def build_server(
         refresh_token_expiry_seconds=settings.oauth_refresh_token_expiry_seconds,
         state_dir=settings.oauth_state_dir,
     )
+
+
+def _add_prefixed_discovery_routes(mcp: FastMCP, auth: PersonalAuthProvider) -> None:
+    """Serve path-aware OAuth discovery when PUBLIC_BASE_URL carries a path prefix.
+
+    With PUBLIC_BASE_URL=https://cloud.example.com/organizer the issuer has a
+    path, so clients look up its metadata at the domain root under
+    /.well-known/oauth-authorization-server/organizer (RFC 8414), outside the
+    prefix a proxy strips. `http_app()` only mounts the root-deployment route;
+    the path-aware ones come from `get_well_known_routes()`, which FastMCP leaves
+    to the operator to mount. Serving them here lets the proxy forward those
+    exact paths unchanged. A root deployment gets no extra routes.
+    """
+    if not urlparse(str(auth.issuer_url)).path.rstrip("/"):
+        return
+    mcp_path = fastmcp.settings.streamable_http_path
+    served = {route.path for route in auth.get_routes(mcp_path) if isinstance(route, Route)}
+    for route in auth.get_well_known_routes(mcp_path):
+        if isinstance(route, Route) and route.path not in served:
+            mcp.custom_route(route.path, methods=sorted(route.methods or ()))(route.endpoint)
+
+
+def build_server(
+    settings: Settings,
+    service: CalDavService | None = None,
+    notes_service: NotesService | None = None,
+    files_service: FilesService | None = None,
+) -> FastMCP:
+    """Construct the FastMCP server with all tools registered.
+
+    The HTTP transport gets OAuth 2.1 auth; stdio gets none.
+
+    `service`/`notes_service`/`files_service` can be injected for testing;
+    default to a real CalDavService/NotesService/FilesService built from
+    `settings`. The file tools are only registered when
+    `settings.files_allowed_paths` is non-empty.
+    """
+    mapping.set_default_timezone(settings.default_timezone)
+    auth = _build_auth(settings)
     mcp = FastMCP(name="nextcloud-organizer-mcp", auth=auth)
+    if auth is not None:
+        _add_prefixed_discovery_routes(mcp, auth)
 
     def tool(*, annotations: ToolAnnotations) -> Callable[[Callable[..., Any]], Any]:
         """`mcp.tool` with the full docstring as the tool description.
@@ -1266,8 +1304,8 @@ def build_server(
           Without a birth year it starts on the next upcoming occurrence.
         - recurrence "FREQ=YEARLY", tags ["Birthday"], visibility
           "private", reminders ["-PT0M", "-P1D"] (on the day itself and the
-          day before). Entries written to the legacy "Birthdays" calendar
-          are tagged "Birthday" instead, matching the entries already in
+          day before). Entries written to the legacy "Geburtstage" calendar
+          are tagged "Geburtstag" instead, matching the entries already in
           it, so one tag still covers the whole calendar.
 
         Args:
@@ -1292,7 +1330,7 @@ def build_server(
                 carries no year. A birth date that is still ahead is rejected.
             calendar: Display name of the target calendar. Left out, it is
                 "Birthdays", except on a server that still has the
-                "Birthdays" calendar an earlier version of this tool wrote
+                "Geburtstage" calendar an earlier version of this tool wrote
                 to and no "Birthdays" - there the existing calendar is used,
                 so birthdays stay in one place instead of being split across
                 two. Naming a calendar explicitly always uses that one.
@@ -2194,14 +2232,96 @@ def build_server(
         await _call_notes(notes_svc.delete_note(note_id))
         return {"id": note_id}
 
+    if settings.files_allowed_paths:
+        _register_file_tools(
+            tool,
+            files_service
+            or FilesService(
+                base_url=settings.notes_base_url,
+                username=settings.caldav_username,
+                password=settings.caldav_password,
+                allowed_paths=settings.files_allowed_paths,
+                timeout=settings.caldav_timeout_seconds,
+            ),
+        )
+
     return mcp
 
 
+def _register_file_tools(
+    tool: Callable[..., Callable[[Callable[..., Any]], Any]], files_svc: FilesService
+) -> None:
+    """Register the read-only Nextcloud Files tools (opt-in via the allow-list)."""
+
+    @tool(annotations=_READ_ONLY)
+    async def list_files(path: str | None = None) -> dict[str, Any]:
+        """List a folder in Nextcloud Files (read-only, allowed folders only).
+
+        Only folders configured in NEXTCLOUD_FILES_ALLOWED_PATHS (and
+        everything below them) can be seen. Call without a path first to get
+        the allowed folders.
+
+        Args:
+            path: Folder path inside the user's files, e.g. "/Schule/LF04".
+                Omit to list the allowed top-level folders.
+
+        Returns:
+            {"path": the listed folder (None for the allowed-folder overview),
+            "entries": [{"path", "name", "type": "folder"|"file", "size":
+            bytes or None, "content_type": MIME type for files, "modified":
+            HTTP date string}]}, folders first, then by name.
+        """
+        return await _call_notes(files_svc.list_files(path))
+
+    @tool(annotations=_READ_ONLY)
+    async def read_file(path: str, max_bytes: int | None = None) -> dict[str, Any]:
+        """Read a text file from Nextcloud Files (UTF-8 only, e.g. .md/.txt/.csv).
+
+        Binary files (images, PDFs, Office documents) are refused, not
+        converted.
+
+        Args:
+            path: File path inside the user's files, e.g. "/Schule/LF04/RAID.md".
+            max_bytes: Read at most this many bytes (default 200000, capped at
+                1000000). Longer files come back cut, with truncated=True.
+
+        Returns:
+            {"path", "content_type", "content": the text, "truncated": bool}.
+        """
+        return await _call_notes(files_svc.read_file(path, max_bytes))
+
+    @tool(annotations=_READ_ONLY)
+    async def search_files(name: str, path: str | None = None, limit: int = 50) -> list[Any]:
+        """Find files and folders by name in Nextcloud Files (not by content).
+
+        Uses Nextcloud's WebDAV search over the allowed folders, matching
+        `name` as a substring of the file name. There is no full-text search
+        of file contents.
+
+        Args:
+            name: Part of the file or folder name to look for, e.g. "RAID".
+            path: Optional folder to search below; defaults to every allowed
+                folder.
+            limit: Maximum results (default 50, capped at 200).
+
+        Returns:
+            Matching entries, same shape as one entry of list_files.
+        """
+        return await _call_notes(files_svc.search_files(name, path, limit))
+
+
 def main() -> None:
-    """Entry point: read config from the environment and run the HTTP server."""
-    logging.basicConfig(level=logging.INFO)
+    """Entry point: read config from the environment and run the configured transport."""
+    # stdout carries the JSON-RPC stream on stdio, so logs must never go there.
+    # basicConfig already defaults to stderr; naming it keeps that from
+    # regressing silently.
+    logging.basicConfig(level=logging.INFO, stream=sys.stderr)
     settings = Settings.from_env()
     mcp = build_server(settings)
+    if settings.transport == "stdio":
+        # The client owns this process: it returns when the client closes stdin.
+        mcp.run(transport="stdio", show_banner=False)
+        return
     # MCP_OAUTH_PASSWORD now only ever travels in the POST body of the
     # /consent form (personal_auth.py, LOCAL PATCH 5), which Uvicorn never
     # logs - but its default access log still records full request paths

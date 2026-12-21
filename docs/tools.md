@@ -1033,7 +1033,7 @@ calendar looks like:
 | `title` | `"🎂 <name> (<birth year>)"` — without the parentheses if no birth year is known |
 | `start` / `end` | The **birth** date, all-day, one day (`end` = `start`) |
 | `recurrence` | `"FREQ=YEARLY"` |
-| `tags` | `["Birthday"]` — `["Birthday"]` for entries written to the legacy `"Birthdays"` calendar, so one tag still covers all of it |
+| `tags` | `["Birthday"]` — `["Geburtstag"]` for entries written to the legacy `"Geburtstage"` calendar, so one tag still covers all of it |
 | `visibility` | `"private"` |
 | `reminders` | `["-PT0M", "-P1D"]` — on the day itself and one day before |
 
@@ -1076,11 +1076,11 @@ actually has, rather than assuming a fixed name:
 | Calendars present | Target | Tag written |
 |---|---|---|
 | `Birthdays` | `Birthdays` | `Birthday` |
-| `Birthdays` only | `Birthdays` | `Birthday` |
+| `Geburtstage` only | `Geburtstage` | `Geburtstag` |
 | both | `Birthdays` | `Birthday` |
 | neither | `Birthdays` | `Birthday` |
 
-`Birthdays` is what this calendar was called before the tool vocabulary was
+`Geburtstage` is what this calendar was called before the tool vocabulary was
 translated to English. A server that already files birthdays there keeps
 filing them there, so the rename does not split one person's birthdays across
 two calendars. Display names are compared **exactly** — a calendar named
@@ -1797,6 +1797,38 @@ While automated integration tests verify API round-trips, client rendering and s
 
 1. **Web UI & Mobile App verification**: After writing or updating a note via `create_note` or `update_note`, open the note in the Nextcloud web UI and in the Notes mobile app (Android / iOS). Confirm that formatting, special characters (German umlauts), emojis, fenced code blocks, and trailing lines render identically.
 2. **App-to-MCP readback**: Edit the note within the Nextcloud Notes mobile app (or web UI), save it, then fetch it back using `get_note`. Confirm that both show the exact same updated content without data loss.
+
+---
+
+## Files
+
+Read-only access to Nextcloud Files over WebDAV. **Opt-in:** these tools are only
+registered when `NEXTCLOUD_FILES_ALLOWED_PATHS` lists at least one folder, e.g.
+`/Schule,/Ausbildung/Berichte`. Every path is normalized first (`..` resolved,
+duplicate slashes removed) and must be one of those folders or lie below one;
+anything else fails with "outside the allowed folders" before a request is sent.
+There are no write, move or delete tools for files.
+
+### `list_files(path=None)`
+
+Without `path`, returns the allowed folders. With a folder path, its direct
+children: `{"path", "entries": [{"path", "name", "type": "folder"|"file", "size",
+"content_type", "modified"}]}`, folders first.
+
+### `read_file(path, max_bytes=None)`
+
+Returns `{"path", "content_type", "content", "truncated"}` for UTF-8 text files
+(Markdown, plain text, CSV, source code). Reads at most `max_bytes` (default
+200 000, capped at 1 000 000). Binary files (images, PDFs, Office files) and
+folders are refused.
+
+### `search_files(name, path=None, limit=50)`
+
+Finds files and folders whose **name** contains `name`, using Nextcloud's WebDAV
+`SEARCH` (`basicsearch` with `like` on the display name), across every allowed
+folder or below `path`. It does not search file contents. Whether matching is
+case-sensitive depends on the Nextcloud database backend. `limit` is capped at
+200.
 
 ---
 

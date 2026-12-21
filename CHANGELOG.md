@@ -7,15 +7,90 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-21
+
+### Added
+
+- Read-only Nextcloud Files tools `list_files`, `read_file` (UTF-8 text) and
+  `search_files` (by name, WebDAV `SEARCH`). Opt-in: they are only registered when
+  `NEXTCLOUD_FILES_ALLOWED_PATHS` lists the folders they may see; every path is
+  checked against that allow-list before any request. See
+  [docs/tools.md](docs/tools.md#files).
+- Native stdio transport for clients on the same machine (Claude Desktop, Claude
+  Code, MCP Inspector): set `MCP_TRANSPORT=stdio` and the client starts the server as
+  a child process. It needs no `PUBLIC_BASE_URL`, OAuth setup, port or `mcp-remote`,
+  and exits when the client closes stdin. The default stays `http`, so existing
+  deployments are unchanged. See the
+  [deployment guide](docs/deployment.md#native-stdio-transport).
+- Caddy deployment recipe for a dedicated MCP hostname alongside an existing
+  Nextcloud proxy, with forwarded-header trust, streaming, logging guidance,
+  and a shared deployment verification checklist. The Caddy recipe filters
+  request URIs and Referer headers from runtime error logs to protect OAuth
+  query parameters even when an upstream request fails. Tested only locally
+  (Caddy 2.11.4, mocked Nextcloud); a public end-to-end run is still pending and
+  feedback is welcome (#70).
+- Shared deployment verification coverage (#75): the Caddy proxy tests now also check
+  incremental SSE delivery through the proxy, the standalone event stream, redirect
+  allow-list denial, and backend restart behavior. The verification checklist gained
+  variants and a record template for Caddy or another proxy, Cloudflare Tunnel,
+  Tailscale Funnel, local HTTP and stdio, plus an evidence matrix that separates
+  automated fixtures from real-deployment results. Troubleshooting in the deployment
+  guide is grouped by failure class.
+- Docker image for `linux/amd64` and `linux/arm64`, published to
+  `ghcr.io/vando-sketch/nextcloud-organizer-mcp` with each release (tags
+  `vX.Y.Z`, `X.Y`, `latest`), plus a `compose.yaml`. Runs as a non-root user and
+  keeps the OAuth state in a `/data` volume. See [Running in Docker](docs/docker.md).
+
+- `nextcloud-organizer-mcp-doctor <url>` checks a deployment the way a remote
+  MCP client sees it: DNS, TLS, the `/mcp` OAuth challenge, protected-resource
+  and authorization-server discovery, advertised URLs that do not match the
+  checked URL (such as a leftover localhost `PUBLIC_BASE_URL`), and routing of
+  the OAuth endpoints. It names what answered instead (Nextcloud, a Cloudflare
+  challenge, another login layer, an unreachable backend) with a fix, and exits
+  non-zero on failure. Read-only and unauthenticated; a pass does not prove that
+  OAuth consent or Nextcloud access work (#74). See
+  [Run the deployment check](docs/deployment.md#run-the-deployment-check).
+- Deployment under a path prefix next to Nextcloud, for example
+  `PUBLIC_BASE_URL=https://cloud.example.com/organizer`, with a Caddy example
+  (`examples/Caddyfile.subpath`) (#73). The server now also answers the RFC 8414
+  path-aware discovery URLs for such an issuer, which the proxy forwards from
+  the domain root. Tested locally with Caddy and a real Nextcloud container;
+  a public run with claude.ai is still pending. A subdomain stays the
+  recommended setup.
+
+### Fixed
+
+- The consent form no longer posts outside a `PUBLIC_BASE_URL` path prefix. It
+  submitted to `/consent` at the domain root, so behind a prefixed proxy the
+  password reached Nextcloud instead of this server and authorization could not
+  complete.
+- `create_birthday` again keeps filing birthdays in an existing legacy
+  `Geburtstage` calendar (tagged `Geburtstag`) when no `Birthdays` calendar
+  exists. The German-to-English rename had overwritten both legacy names with
+  the English ones, so the fallback never triggered and a new `Birthdays`
+  calendar was created next to the old one.
+- `nextcloud-organizer-mcp-admin revoke ""` is now refused. An empty prefix
+  matched every token and revoked all of them.
+
+### Documentation
+
+- Deployment guide: local-only use without a public URL (loopback
+  `PUBLIC_BASE_URL`, no consent password, `mcp-remote` and Claude Code setup,
+  redirect-domain notes).
+- Deployment guide: Cloudflare Tunnel recipe as an alternative to Tailscale
+  Funnel, with the tested and untested parts listed explicitly. A named tunnel
+  with a stable hostname is still unverified and feedback is welcome.
+
 ## [0.2.2] - 2026-11-11
 
 ### Security
 
-- Locked dependencies updated for the Docker image and `uv sync --locked`
-  installs: authlib 1.9.5, certifi 2026.10.23, opentelemetry-api 1.45.2, and
-  FastMCP 4.1.8 (with MCP SDK 2.3.0). No code, tool or configuration changes.
-  Installs via `pip`/`uvx` resolve dependencies themselves and are unaffected by
-  the lockfile; upgrading those packages there picks up the same fixes.
+- Locked dependencies updated for `uv sync --locked` installs from a checkout:
+  authlib 1.9.5, certifi 2026.10.23, opentelemetry-api 1.45.2, and FastMCP 4.1.8
+  (with MCP SDK 2.3.0). No code, tool or configuration changes. Installs via
+  `pip`/`uvx` resolve dependencies themselves and are unaffected by the
+  lockfile; upgrading those packages there picks up the same fixes. No Docker
+  image was published for 0.2.2 (the image build only exists on `dev`).
 
 ## [0.2.1] - 2026-09-29
 
@@ -730,7 +805,8 @@ High-level summary of the work packages from the initial code review:
   read-only `RRULE` surfacing; CalDAV rate-limit backoff; scheduled
   integration-test workflow.
 
-[Unreleased]: https://github.com/Vando-sketch/nextcloud-organizer-mcp/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/Vando-sketch/nextcloud-organizer-mcp/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/Vando-sketch/nextcloud-organizer-mcp/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/Vando-sketch/nextcloud-organizer-mcp/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/Vando-sketch/nextcloud-organizer-mcp/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/Vando-sketch/nextcloud-organizer-mcp/compare/v0.1.1...v0.2.0

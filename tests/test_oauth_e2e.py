@@ -14,6 +14,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import re
 import secrets
 import shutil
 import socket
@@ -24,13 +25,23 @@ from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
 import pytest
 import uvicorn
 from conftest import TEST_OAUTH_PASSWORD
 from fastmcp import Client
+from mcp.client.auth import OAuthClientProvider, TokenStorage
+from mcp.shared.auth import (
+    AuthorizationCodeResult,
+    OAuthClientInformationFull,
+    OAuthClientMetadata,
+    OAuthToken,
+)
+from pydantic import AnyUrl
+from starlette.responses import PlainTextResponse
+from starlette.routing import Route
 
 from nextcloud_organizer_mcp.caldav_client import CalDavService
 from nextcloud_organizer_mcp.config import Settings
@@ -70,6 +81,32 @@ def running_server(settings: Settings) -> Iterator[str]:
         server.should_exit = True
         thread.join(timeout=10)
         sock.close()
+
+
+@pytest.fixture(scope="module")
+def shared_base(tmp_path_factory) -> Iterator[str]:
+    """One server for the tests that don't restart it or seed its state dir.
+
+    Starting and stopping uvicorn costs ~0.25 s, which dominated this module.
+    Every test sharing this server registers its own client and codes, so none
+    depends on another's leftovers; the two tests that need a fresh or
+    restarted server keep using `running_server(settings)` directly.
+    """
+    module_settings = Settings(
+        caldav_url="https://cloud.example.com/remote.php/dav/",
+        caldav_username="testuser",
+        caldav_password="testpass",
+        notes_base_url="https://cloud.example.com",
+        public_base_url="https://test.example.com",
+        oauth_password=TEST_OAUTH_PASSWORD,
+        oauth_state_dir=str(tmp_path_factory.mktemp("oauth-state")),
+        oauth_allowed_redirect_domains=None,
+        oauth_access_token_expiry_seconds=30 * 24 * 60 * 60,
+        host="127.0.0.1",
+        port=8000,
+    )
+    with running_server(module_settings) as base:
+        yield base
 
 
 def _pkce() -> tuple[str, str]:
@@ -165,8 +202,8 @@ def _list_tool_names(base_url: str, access_token: str) -> set[str]:
     return asyncio.run(go())
 
 
-def test_discovery_advertises_the_flow_endpoints(settings):
-    with running_server(settings) as base, httpx.Client(base_url=base) as http:
+def test_discovery_advertises_the_flow_endpoints(shared_base):
+    with httpx.Client(base_url=shared_base) as http:
         meta = http.get("/.well-known/oauth-authorization-server").json()
         assert meta["registration_endpoint"].endswith("/register")
         assert meta["authorization_endpoint"].endswith("/authorize")
@@ -174,15 +211,15 @@ def test_discovery_advertises_the_flow_endpoints(settings):
         assert "S256" in meta["code_challenge_methods_supported"]
 
 
-def test_full_flow_ends_in_an_authenticated_mcp_session(settings):
-    with running_server(settings) as base, httpx.Client(base_url=base) as http:
+def test_full_flow_ends_in_an_authenticated_mcp_session(shared_base):
+    with httpx.Client(base_url=shared_base) as http:
         _, token = _full_flow(http)
         assert token["token_type"].lower() == "bearer"
-        assert "list_task_lists" in _list_tool_names(base, token["access_token"])
+        assert "list_task_lists" in _list_tool_names(shared_base, token["access_token"])
 
 
-def test_wrong_password_is_rejected_and_the_right_one_still_works(settings):
-    with running_server(settings) as base, httpx.Client(base_url=base) as http:
+def test_wrong_password_is_rejected_and_the_right_one_still_works(shared_base):
+    with httpx.Client(base_url=shared_base) as http:
         client_id = _register(http)
         _, challenge = _pkce()
         pending = _authorize(http, client_id, challenge)
@@ -192,8 +229,8 @@ def test_wrong_password_is_rejected_and_the_right_one_still_works(settings):
         assert _consent(http, pending, TEST_OAUTH_PASSWORD).status_code == 302
 
 
-def test_pending_key_is_single_use(settings):
-    with running_server(settings) as base, httpx.Client(base_url=base) as http:
+def test_pending_key_is_single_use(shared_base):
+    with httpx.Client(base_url=shared_base) as http:
         client_id = _register(http)
         _, challenge = _pkce()
         pending = _authorize(http, client_id, challenge)
@@ -201,8 +238,8 @@ def test_pending_key_is_single_use(settings):
         assert _consent(http, pending, TEST_OAUTH_PASSWORD).status_code == 400
 
 
-def test_wrong_pkce_verifier_is_rejected(settings):
-    with running_server(settings) as base, httpx.Client(base_url=base) as http:
+def test_wrong_pkce_verifier_is_rejected(shared_base):
+    with httpx.Client(base_url=shared_base) as http:
         client_id = _register(http)
         _, challenge = _pkce()
         pending = _authorize(http, client_id, challenge)
@@ -213,8 +250,8 @@ def test_wrong_pkce_verifier_is_rejected(settings):
         assert response.json()["error"] == "invalid_grant"
 
 
-def test_authorization_code_cannot_be_replayed(settings):
-    with running_server(settings) as base, httpx.Client(base_url=base) as http:
+def test_authorization_code_cannot_be_replayed(shared_base):
+    with httpx.Client(base_url=shared_base) as http:
         client_id = _register(http)
         verifier, challenge = _pkce()
         pending = _authorize(http, client_id, challenge)
@@ -224,22 +261,22 @@ def test_authorization_code_cannot_be_replayed(settings):
         assert _exchange_code(http, client_id, code, verifier).status_code == 401
 
 
-def test_refresh_rotates_the_refresh_token(settings):
-    with running_server(settings) as base, httpx.Client(base_url=base) as http:
+def test_refresh_rotates_the_refresh_token(shared_base):
+    with httpx.Client(base_url=shared_base) as http:
         client_id, first = _full_flow(http)
         refreshed = _refresh(http, client_id, first["refresh_token"])
         assert refreshed.status_code == 200, refreshed.text
         second = refreshed.json()
         assert second["refresh_token"] != first["refresh_token"]
-        assert "list_task_lists" in _list_tool_names(base, second["access_token"])
+        assert "list_task_lists" in _list_tool_names(shared_base, second["access_token"])
         assert _refresh(http, client_id, first["refresh_token"]).status_code == 401
 
 
-def test_invalid_refresh_token_gets_401_invalid_grant(settings):
+def test_invalid_refresh_token_gets_401_invalid_grant(shared_base):
     # New with FastMCP 4: an invalid/expired grant is a 401 (MCP spec), not the
     # SDK's 400 that FastMCP 2.x answered - every invalid_grant assertion in this
     # module expects 401.
-    with running_server(settings) as base, httpx.Client(base_url=base) as http:
+    with httpx.Client(base_url=shared_base) as http:
         client_id = _register(http)
         response = _refresh(http, client_id, "prt_does_not_exist")
         assert response.status_code == 401
@@ -287,10 +324,10 @@ def _rpc_result(response: httpx.Response) -> dict:
     return response.json()
 
 
-def test_previous_protocol_version_session_still_works(settings):
+def test_previous_protocol_version_session_still_works(shared_base):
     # FastMCP 4 negotiates the newest protocol per connection; Claude's connector
     # may still speak the 2025-06-18 session-based one. A raw handshake pins that.
-    with running_server(settings) as base, httpx.Client(base_url=base) as http:
+    with httpx.Client(base_url=shared_base) as http:
         _, token = _full_flow(http)
         init = _mcp_post(
             http,
@@ -331,9 +368,9 @@ def test_previous_protocol_version_session_still_works(settings):
 
 
 @pytest.mark.parametrize("application_type", ["web", "native"])
-def test_dcr_accepts_an_application_type(settings, application_type):
+def test_dcr_accepts_an_application_type(shared_base, application_type):
     # SEP-837: FastMCP 4 honors OAuth application_type during registration.
-    with running_server(settings) as base, httpx.Client(base_url=base) as http:
+    with httpx.Client(base_url=shared_base) as http:
         response = http.post(
             "/register",
             json={
@@ -346,3 +383,149 @@ def test_dcr_accepts_an_application_type(settings, application_type):
             },
         )
         assert response.status_code == 201, response.text
+
+
+PREFIX = "/organizer"
+
+
+def _prefix_proxy(app, prefix: str):
+    """Route like the documented subpath proxy (examples/Caddyfile.subpath).
+
+    `prefix/*` reaches the app with the prefix stripped; the issuer's
+    root-level discovery paths reach it unchanged; everything else belongs to
+    the other site on the domain (Nextcloud), stood in for by a 404.
+    """
+    discovery = (
+        f"/.well-known/oauth-authorization-server{prefix}",
+        f"/.well-known/openid-configuration{prefix}",
+    )
+
+    async def proxy(scope, receive, send):
+        if scope["type"] == "http":
+            path = scope["path"]
+            if path.startswith(f"{prefix}/"):
+                stripped = path[len(prefix) :]
+                scope = {**scope, "path": stripped, "raw_path": stripped.encode()}
+            elif not (
+                path in discovery
+                or path.startswith(f"/.well-known/oauth-protected-resource{prefix}/")
+            ):
+                await PlainTextResponse("other site", status_code=404)(scope, receive, send)
+                return
+        await app(scope, receive, send)
+
+    return proxy
+
+
+@contextmanager
+def running_prefixed_server(settings: Settings, service: MagicMock) -> Iterator[str]:
+    """Serve the app behind `_prefix_proxy`; yield the public base URL with the prefix."""
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    base_url = f"http://127.0.0.1:{sock.getsockname()[1]}{PREFIX}"
+    local = replace(
+        settings,
+        public_base_url=base_url,
+        host="127.0.0.1",
+        oauth_allowed_redirect_domains=["claude.ai"],
+    )
+    app = _prefix_proxy(build_server(local, service=service).http_app(), PREFIX)
+    server = uvicorn.Server(uvicorn.Config(app, log_level="warning", access_log=False))
+    thread = threading.Thread(target=lambda: asyncio.run(server.serve([sock])), daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while not server.started:
+        assert thread.is_alive() and time.monotonic() < deadline, "server did not start"
+        time.sleep(0.02)
+    try:
+        yield base_url
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+        sock.close()
+
+
+class _MemoryTokenStorage(TokenStorage):
+    def __init__(self) -> None:
+        self.tokens: OAuthToken | None = None
+        self.client: OAuthClientInformationFull | None = None
+
+    async def get_tokens(self) -> OAuthToken | None:
+        return self.tokens
+
+    async def set_tokens(self, tokens: OAuthToken) -> None:
+        self.tokens = tokens
+
+    async def get_client_info(self) -> OAuthClientInformationFull | None:
+        return self.client
+
+    async def set_client_info(self, client_info: OAuthClientInformationFull) -> None:
+        self.client = client_info
+
+
+def test_subpath_deployment_completes_the_sdk_client_flow(settings):
+    # The MCP SDK's own OAuth client does the discovery: 401 challenge,
+    # protected-resource metadata, then RFC 8414 path-aware authorization
+    # server metadata at the domain root. The browser part is played by
+    # submitting the consent form wherever its action points.
+    service = MagicMock(spec=CalDavService)
+    service.list_task_lists.return_value = [{"name": "Tasks", "url": "https://x/tasks/"}]
+    visited: list[str] = []
+    callback: dict[str, str] = {}
+
+    async def open_browser(authorize_url: str) -> None:
+        async with httpx.AsyncClient() as browser:
+            response = await browser.get(authorize_url)
+            assert response.status_code == 302
+            consent_url = urljoin(authorize_url, response.headers["location"])
+            page = await browser.get(consent_url)
+            action = re.search(r'<form method="POST" action="([^"]+)"', page.text)
+            pending = re.search(r'name="pending" value="([^"]+)"', page.text)
+            assert action and pending, page.text
+            submit_url = urljoin(consent_url, action.group(1))
+            visited.extend([consent_url, submit_url])
+            response = await browser.post(
+                submit_url, data={"pending": pending.group(1), "password": TEST_OAUTH_PASSWORD}
+            )
+            assert response.status_code == 302, response.text
+            query = parse_qs(urlparse(response.headers["location"]).query)
+            callback.update(code=query["code"][0], state=query["state"][0])
+
+    async def receive_callback() -> AuthorizationCodeResult:
+        return AuthorizationCodeResult(code=callback["code"], state=callback["state"])
+
+    with running_prefixed_server(settings, service) as base:
+        provider = OAuthClientProvider(
+            f"{base}/mcp",
+            OAuthClientMetadata(
+                client_name="subpath-e2e",
+                redirect_uris=[AnyUrl(REDIRECT_URI)],
+                grant_types=["authorization_code", "refresh_token"],
+                response_types=["code"],
+                token_endpoint_auth_method="none",
+            ),
+            _MemoryTokenStorage(),
+            open_browser,
+            receive_callback,
+        )
+
+        async def call_tool() -> str:
+            async with Client(f"{base}/mcp", auth=provider) as client:
+                result = await client.call_tool("list_task_lists", {})
+                return result.content[0].text
+
+        assert json.loads(asyncio.run(call_tool())) == service.list_task_lists.return_value
+
+    consent_page, consent_submit = visited
+    assert urlparse(consent_page).path == f"{PREFIX}/consent"
+    assert urlparse(consent_submit).path == f"{PREFIX}/consent"
+
+
+def test_root_deployment_adds_no_path_aware_discovery_routes(settings):
+    app = build_server(settings, service=MagicMock(spec=CalDavService)).http_app()
+    paths = [route.path for route in app.routes if isinstance(route, Route)]
+    well_known = sorted(path for path in paths if path.startswith("/.well-known/"))
+    assert well_known == [
+        "/.well-known/oauth-authorization-server",
+        "/.well-known/oauth-protected-resource/mcp",
+    ]

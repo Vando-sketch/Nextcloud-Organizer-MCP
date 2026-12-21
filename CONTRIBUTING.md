@@ -5,8 +5,10 @@
 - `main` is the released state and the default branch. Do not commit to it directly.
 - `dev` is where work happens. Branch from `dev`, open PRs against `dev`.
 - Releases are cut by merging `dev` into `main` and tagging `main`.
-- A release bumps the version in `pyproject.toml` and in both places in
-  `server.json`. After the GitHub release has published to PyPI, publish the
+- A release bumps the version in `pyproject.toml` and in all places in
+  `server.json` (`version`, the PyPI package's `version`, and the tag of the
+  Docker image identifier). After the GitHub release has published to PyPI and
+  the Docker job has pushed the image to GHCR, publish the
   same version to the MCP Registry with `mcp-publisher login github` and
   `mcp-publisher publish`.
 
@@ -40,6 +42,25 @@ uv run pytest -q --cov=src/nextcloud_organizer_mcp --cov-report=term-missing --c
   below 90%, add tests rather than lowering the gate.
 
 ## Integration tests
+
+### Reverse-proxy regression tests
+
+The default suite checks Uvicorn's forwarded-header trust and consent rate limiting.
+To also run through a real Caddy HTTPS proxy, install Caddy and run:
+
+```bash
+RUN_PROXY_TESTS=1 uv run pytest tests/test_proxy_deployment.py -q
+# If Caddy is not on PATH:
+CADDY_BIN=/absolute/path/to/caddy RUN_PROXY_TESTS=1 uv run pytest tests/test_proxy_deployment.py -q
+```
+
+These tests use temporary certificates and loopback ports, without modifying system
+certificate trust. Nextcloud is mocked. CI runs them in a separate job with a pinned
+Caddy binary; an explicitly enabled run fails if Caddy is missing. Public DNS/TLS,
+external MCP clients and real Nextcloud still need the
+[deployment verification checklist](docs/deployment-verification.md).
+
+### Real Nextcloud integration tests
 
 Unit tests mock the `caldav` library and the Notes REST API (via
 `httpx.MockTransport`) entirely - no network access, no real Nextcloud instance
