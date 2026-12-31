@@ -5,7 +5,7 @@
       {
         "tool": "create_task_list",
         "args": {
-          "display_name": "Work"
+          "name": "Work"
         },
         "result": {
           "name": "Work"
@@ -14,7 +14,7 @@
       {
         "tool": "create_calendar",
         "args": {
-          "display_name": "Work",
+          "name": "Work",
           "color": "#0082c9"
         },
         "result": {
@@ -23,21 +23,41 @@
         }
       },
       {
-        "tool": "create_task",
+        "tool": "create_tasks",
         "args": {
           "list_name": "Work",
-          "title": "Finish Q4 report",
-          "due_date": "2026-10-01T17:00:00",
-          "priority": "high",
-          "tags": [
-            "report"
-          ],
-          "reminders": [
-            "-PT2H"
+          "tasks": [
+            {
+              "title": "Finish Q4 report",
+              "due_date": "2027-01-07T17:00:00",
+              "priority": "high",
+              "tags": [
+                "report"
+              ],
+              "reminders": [
+                "-PT2H"
+              ]
+            }
           ]
         },
         "result": {
-          "uid": "ede57667…"
+          "tasks": [
+            {
+              "uid": "22b560c3…",
+              "title": "Finish Q4 report",
+              "due_date": "2027-01-07T17:00:00+01:00",
+              "priority": "high",
+              "progress_percent": 0,
+              "status": "open",
+              "tags": [
+                "report"
+              ],
+              "reminders": [
+                "-PT2H"
+              ],
+              "list": "Work"
+            }
+          ]
         }
       }
     ]
@@ -46,24 +66,32 @@
     "prompt": "Add a weekly team sync, Mondays 10:00 for 30 minutes.",
     "steps": [
       {
-        "tool": "create_event",
+        "tool": "create_events",
         "args": {
           "calendar_name": "Work",
-          "title": "Team sync",
-          "start": "2026-10-05T10:00:00",
-          "end": "2026-10-05T10:30:00",
-          "recurrence": "FREQ=WEEKLY;BYDAY=MO",
-          "location": "Room 4"
+          "events": [
+            {
+              "title": "Team sync",
+              "start": "2027-01-04T10:00:00",
+              "end": "2027-01-04T10:30:00",
+              "recurrence": "FREQ=WEEKLY;BYDAY=MO",
+              "location": "Room 4"
+            }
+          ]
         },
         "result": {
-          "uid": "ce21f27a…",
-          "title": "Team sync",
-          "start": "2026-10-05T10:00:00+02:00",
-          "end": "2026-10-05T10:30:00+02:00",
-          "all_day": false,
-          "location": "Room 4",
-          "recurrence": "FREQ=WEEKLY;BYDAY=MO",
-          "calendar": "Work"
+          "events": [
+            {
+              "uid": "a086f761…",
+              "title": "Team sync",
+              "start": "2027-01-04T10:00:00+01:00",
+              "end": "2027-01-04T10:30:00+01:00",
+              "all_day": false,
+              "location": "Room 4",
+              "recurrence": "FREQ=WEEKLY;BYDAY=MO",
+              "calendar": "Work"
+            }
+          ]
         }
       }
     ]
@@ -77,14 +105,13 @@
           "list_names": [
             "Work"
           ],
-          "search_text": "Q4",
-          "compact": true
+          "search_text": "Q4"
         },
         "result": [
           {
-            "uid": "ede57667…",
+            "uid": "22b560c3…",
             "title": "Finish Q4 report",
-            "due_date": "2026-10-01T17:00:00+02:00",
+            "due_date": "2027-01-07T17:00:00+01:00",
             "priority": "high",
             "progress_percent": 0,
             "status": "open",
@@ -99,17 +126,35 @@
         ]
       },
       {
-        "tool": "create_event_from_task",
+        "tool": "create_events",
         "args": {
-          "list_name": "Work",
           "calendar_name": "Work",
-          "start": "2026-10-01T09:00:00",
-          "duration_minutes": 120,
-          "task_uid": "…"
+          "events": [
+            {
+              "title": "Finish Q4 report",
+              "start": "2027-01-07T09:00:00",
+              "end": "2027-01-07T11:00:00",
+              "linked_task": "22b560c3…"
+            }
+          ]
         },
         "result": {
-          "uid": "36caaa5e…",
-          "task_uid": "ede57667…"
+          "events": [
+            {
+              "uid": "aea8b7df…",
+              "title": "Finish Q4 report",
+              "start": "2027-01-07T09:00:00+01:00",
+              "end": "2027-01-07T11:00:00+01:00",
+              "all_day": false,
+              "linked_tasks": [
+                {
+                  "uid": "22b560c3…",
+                  "relation": "time_block"
+                }
+              ],
+              "calendar": "Work"
+            }
+          ]
         }
       }
     ]
@@ -120,23 +165,20 @@
       {
         "tool": "get_agenda",
         "args": {
-          "date": "2026-10-01"
+          "date": "2027-01-07"
         },
         "result": {
-          "date": "2026-10-01",
+          "date": "2027-01-07",
           "events": [
             {
-              "uid": "36caaa5e…",
+              "uid": "aea8b7df…",
               "title": "Finish Q4 report",
-              "start": "2026-10-01T09:00:00+02:00",
-              "end": "2026-10-01T11:00:00+02:00",
+              "start": "2027-01-07T09:00:00+01:00",
+              "end": "2027-01-07T11:00:00+01:00",
               "all_day": false,
-              "tags": [
-                "report"
-              ],
               "linked_tasks": [
                 {
-                  "uid": "ede57667…",
+                  "uid": "22b560c3…",
                   "relation": "time_block"
                 }
               ],
@@ -145,9 +187,9 @@
           ],
           "tasks": [
             {
-              "uid": "ede57667…",
+              "uid": "22b560c3…",
               "title": "Finish Q4 report",
-              "due_date": "2026-10-01T17:00:00+02:00",
+              "due_date": "2027-01-07T17:00:00+01:00",
               "priority": "high",
               "progress_percent": 0,
               "status": "open",
@@ -168,20 +210,26 @@
     "prompt": "Start a note for the Q4 report with an outline.",
     "steps": [
       {
-        "tool": "create_note",
+        "tool": "create_notes",
         "args": {
-          "title": "Q4 report",
-          "category": "Work",
-          "content": "# Q4 report\n\n## Status\nDraft not started.\n\n## Open questions\n- Which revenue figures are final?\n"
+          "notes": [
+            {
+              "title": "Q4 report",
+              "category": "Work",
+              "content": "# Q4 report\n\n## Status\nDraft not started.\n\n## Open questions\n- Which revenue figures are final?\n"
+            }
+          ]
         },
         "result": {
-          "id": 80,
-          "title": "Q4 report",
-          "category": "Work",
-          "favorite": false,
-          "modified": "2026-09-29T15:43:45+02:00",
-          "content": "# Q4 report\n\n## Status\nDraft not started.\n\n## Open questions\n- Which revenue figures are final?\n",
-          "read_only": false
+          "notes": [
+            {
+              "id": 100,
+              "title": "Q4 report",
+              "category": "Work",
+              "favorite": false,
+              "modified": "2026-12-31T18:18:31+01:00"
+            }
+          ]
         }
       },
       {
@@ -191,13 +239,15 @@
           "content": "## Status\nOutline done, writing Thursday."
         },
         "result": {
-          "id": 80,
-          "title": "Q4 report",
-          "category": "Work",
-          "favorite": false,
-          "modified": "2026-09-29T15:43:46+02:00",
-          "content": "# Q4 report\n\n## Status\nOutline done, writing Thursday.\n\n## Open questions\n- Which revenue figures are final?\n",
-          "read_only": false
+          "notes": [
+            {
+              "id": 100,
+              "title": "Q4 report",
+              "category": "Work",
+              "favorite": false,
+              "modified": "2026-12-31T18:18:33+01:00"
+            }
+          ]
         }
       }
     ]

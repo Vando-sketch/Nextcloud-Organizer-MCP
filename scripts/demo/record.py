@@ -12,11 +12,14 @@ only reads transcript.json.
 from __future__ import annotations
 
 import sys
+from datetime import date, timedelta
 from pathlib import Path
 
 from playwright.sync_api import Page, sync_playwright
 
 NC = "http://localhost:8088"
+# The week that run_demo.py fills.
+NEXT_MONDAY = date.today() + timedelta(days=7 - date.today().weekday())
 
 
 def login(page: Page) -> None:
@@ -39,9 +42,12 @@ def screenshots(browser, out: Path) -> None:
     ctx = browser.new_context(viewport={"width": 1280, "height": 800}, locale="en-US")
     page = ctx.new_page()
     login(page)
-    page.goto(f"{NC}/apps/calendar/timeGridWeek/now")
+    page.goto(f"{NC}/apps/calendar/timeGridWeek/{NEXT_MONDAY}")
     page.wait_for_timeout(4000)
     dismiss_dialogs(page)
+    # The week keeps its old width when the side panel closes.
+    page.evaluate("window.dispatchEvent(new Event('resize'))")
+    page.wait_for_timeout(1000)
     page.screenshot(path=str(out / "calendar.png"))
     page.goto(f"{NC}/apps/tasks/")
     page.wait_for_timeout(4000)

@@ -12,7 +12,7 @@ reproduce an issue on the latest release (or on `main`) before reporting it.
 
 | Version         | Supported |
 | --------------- | --------- |
-| latest `0.x`    | Yes       |
+| latest `1.x`    | Yes       |
 | older releases  | No        |
 
 ## Reporting a vulnerability
@@ -81,8 +81,8 @@ Out of scope:
 
 ## Hardening your deployment
 
-See the [Authentication](README.md#authentication) section of the README and
-the [deployment guide](docs/deployment.md). In short: always set a long random
+See [Authentication](docs/authentication.md) and the
+[setup guide](docs/deployment.md). In short: always set a long random
 `MCP_OAUTH_PASSWORD`, use a dedicated Nextcloud app password (never your
 account password), keep the server bound to `127.0.0.1` behind a TLS-
 terminating proxy, keep the environment file and `MCP_OAUTH_STATE_DIR`

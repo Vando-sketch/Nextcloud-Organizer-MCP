@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import re
-from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
@@ -15,25 +13,26 @@ from .mapping import (
     _ICAL_CLASS_TO_LABEL,
     _anchored,
     _as_utc,
-    _component_start,
     _component_zone,
-    _exdate_component_values,
     _extract_categories,
     _extract_exdates,
-    _occurrence_key,
+    _fold,
+    _follow_new_start,
+    _repeat_in_default_zone,
     _set,
-    _wire_zone,
+    _starts_repeating,
     apply_alarms,
+    change_exdates,
+    change_tags,
     extract_alarms,
     format_datetime_output,
-    get_default_timezone,
     local_midnight,
-    match_existing_exdates,
     names_timezone,
     parse_datetime_input,
     parse_rrule_text,
-    resolve_exdate_specs,
+    series_anchor,
     visibility_label_to_ical,
+    without_values,
 )
 from .mapping import (
     _check_exdates_match_occurrences as _shared_check_exdates,
@@ -64,7 +63,7 @@ _ICAL_STATUS_TO_LABEL: dict[str, str] = {v: k for k, v in STATUS_LABELS.items()}
 # On *events*, PARENT/CHILD carry the task-link semantics of
 # `link_task_to_event` (server.py) rather than a generic subtask hierarchy -
 # a RELATED-TO is only ever written on a VEVENT by that tool (or
-# `linked_task`/`create_event_from_task`, both "time_block"), never by
+# `linked_task` in create_events, always "time_block"), never by
 # a task-side operation. So the labels here reuse `link_task_to_event`'s own
 # `relation` vocabulary ("time_block"/"prerequisite") instead of the
 # generic "parent"/"child" used on the VTODO side
@@ -82,7 +81,7 @@ RELTYPE_LABELS: dict[str, str] = {
 PARTSTAT_LABELS: dict[str, str] = {
     "pending": "NEEDS-ACTION",
     "accepted": "ACCEPTED",
-    "cancelled": "DECLINED",
+    "declined": "DECLINED",
     "tentative": "TENTATIVE",
     "delegated": "DELEGATED",
 }
@@ -94,12 +93,12 @@ _ICAL_PARTSTAT_TO_LABEL: dict[str, str] = {v: k for k, v in PARTSTAT_LABELS.item
 # support).
 RESPOND_PARTSTAT_LABELS: dict[str, str] = {
     "accepted": "ACCEPTED",
-    "cancelled": "DECLINED",
+    "declined": "DECLINED",
     "tentative": "TENTATIVE",
 }
 
 # RFC 5545 ROLE -> the role label, surfaced in `attendees` entries and accepted
-# in `attendees` entries passed to create_event/update_event. A missing ROLE
+# in `attendees` entries passed to create_events/update_events. A missing ROLE
 # parameter means REQ-PARTICIPANT per RFC 5545.
 ROLE_LABELS: dict[str, str] = {
     "chair": "CHAIR",
@@ -139,16 +138,16 @@ _CLEAR_SPECS: dict[str, tuple[str, str | None]] = {
 
 @dataclass(frozen=True)
 class EventFields:
-    """The optional event fields shared by create_event/update_event, in one place.
+    """The optional event fields shared by create_events/update_events, in one place.
 
     Mirrors `mapping.TaskFields`: the MCP tool functions keep their flat,
     flat parameter lists - that's the LLM-facing tool
     contract - and build an `EventFields` internally; everything below that
     layer works with this dataclass instead of a long kwarg list.
 
-    A field left as `None` means "leave unchanged" (update_event) or "not
-    set" (create_event). `clear` names fields to remove entirely on
-    update_event instead - see `apply_event_fields` for the accepted names
+    A field left as `None` means "leave unchanged" (update_events) or "not
+    set" (create_events). `clear` names fields to remove entirely on
+    update_events instead - see `apply_event_fields` for the accepted names
     and the validation rules (unknown names, and setting+clearing the same
     field in one call, both raise `InvalidEventDataError`).
 
@@ -184,240 +183,11 @@ class EventFields:
     url: str | None = None  # URL
     linked_task: str | None = None  # VTODO UID -> RELATED-TO;RELTYPE=PARENT (timeboxing)
     attendees: list[dict] | None = None  # ATTENDEEs; see apply_event_fields for entry shape
+    add_tags: list[str] | None = None
+    remove_tags: list[str] | None = None
+    add_exception_dates: list[str] | None = None
+    remove_exception_dates: list[str] | None = None
     clear: tuple[str, ...] | list[str] = field(default_factory=tuple)
-
-
-# --- Birthday convention (create_birthday) -----------------------------------
-#
-# Birthdays are plain VEVENTs, but every one of them is written the same way:
-# an all-day event on the birth date, repeating yearly, titled with a cake and
-# the birth year in parentheses. Writing that by hand is a create_event plus an
-# update_event per person and four fields that are easy to get subtly wrong
-# (a missing tag, a public birthday, a start in the current year instead of the
-# birth year - which silently loses the age the title promises). `create_birthday`
-# takes name + date and this module fills in the rest.
-
-#: Default calendar `create_birthday` writes to.
-BIRTHDAY_CALENDAR = "Birthdays"
-
-#: What that calendar was called before the German vocabulary was translated.
-#: A caller who names no calendar gets `BIRTHDAY_CALENDAR`, unless only this
-#: one exists - see `resolve_birthday_calendar`. Renaming the tool vocabulary
-#: must not strand the birthdays an earlier version already filed.
-LEGACY_BIRTHDAY_CALENDAR = "Birthdays"
-
-#: Title prefix; the birth year, when known, follows the name in parentheses.
-BIRTHDAY_TITLE_PREFIX = "🎂"
-
-#: The fixed field values every birthday entry gets.
-BIRTHDAY_TAG = "Birthday"
-#: The tag entries in `LEGACY_BIRTHDAY_CALENDAR` were written with. The tag
-#: follows the calendar (`birthday_tag_for`) so a legacy calendar keeps one
-#: tag across all its entries instead of ending up half-tagged either way.
-LEGACY_BIRTHDAY_TAG = "Birthday"
-BIRTHDAY_RRULE = "FREQ=YEARLY"
-BIRTHDAY_VISIBILITY = "private"
-#: On the day itself (00:00 of the all-day event) and one day before.
-BIRTHDAY_REMINDERS: tuple[str, ...] = ("-PT0M", "-P1D")
-
-#: `date`: "MM-DD", or "YYYY-MM-DD" with the birth year already in it.
-_BIRTHDAY_DATE_RE = re.compile(r"^(?:(\d{4})-)?(\d{1,2})-(\d{1,2})$")
-
-#: A trailing "(1975)" in `name` - i.e. a title copied back from an existing
-#: entry - names the birth year too rather than becoming part of the name.
-_TRAILING_YEAR_RE = re.compile(r"^(?P<name>.*?)\s*\((?P<year>\d{4})\)$")
-
-#: Safety bound for the leap-day search in `_next_occurrence`: the longest
-#: real gap between leap years is 8 (2096 -> 2104).
-_MAX_YEAR_LOOKAHEAD = 8
-
-
-def _today_local() -> date:
-    """Today's date in the server's default timezone."""
-    return datetime.now(get_default_timezone()).date()
-
-
-def _birthday_name_and_year(name: str) -> tuple[str, int | None]:
-    """Split a birthday `name` into the bare name and a year it spells out.
-
-    Strips a leading cake and a trailing "(1975)" so that passing a title read
-    back from an existing entry ("🎂 Dad (1975)") produces the same name as
-    passing "Dad" - not "🎂 🎂 Dad (1975) (1975)".
-    """
-    cleaned = name.strip()
-    while cleaned.startswith(BIRTHDAY_TITLE_PREFIX):
-        cleaned = cleaned[len(BIRTHDAY_TITLE_PREFIX) :].strip()
-    year: int | None = None
-    match = _TRAILING_YEAR_RE.match(cleaned)
-    if match:
-        cleaned = match.group("name").strip()
-        year = int(match.group("year"))
-    if not cleaned:
-        raise InvalidEventDataError("name must not be empty.")
-    return cleaned, year
-
-
-def _birthday_month_day(date_text: str) -> tuple[int | None, int, int]:
-    """Parse `date_text` into (year or None, month, day), validating the day exists."""
-    match = _BIRTHDAY_DATE_RE.match(date_text.strip())
-    if match is None:
-        raise InvalidEventDataError(
-            f"Could not parse date '{date_text}': expected 'MM-DD' (e.g. '07-04'), or "
-            "'YYYY-MM-DD' with the birth year in it."
-        )
-    year_text, month_text, day_text = match.groups()
-    month, day = int(month_text), int(day_text)
-    try:
-        # A leap year, so that 02-29 validates here and is only rejected below
-        # if an actual *birth year* without a Feb 29 is given.
-        date(2000, month, day)
-    except ValueError:
-        raise InvalidEventDataError(
-            f"Could not parse date '{date_text}': {month:02d}-{day:02d} is not a valid month/day."
-        ) from None
-    return (int(year_text) if year_text else None, month, day)
-
-
-def _resolve_birth_year(sources: dict[str, int | None]) -> int | None:
-    """Reconcile the birth year given via `year`, `date` and/or `name`.
-
-    Each source may name it; naming it twice is fine as long as they agree,
-    and disagreeing is an error rather than a silent pick. Returns None when
-    no source names a year at all (an unknown birth year is allowed - the
-    title then carries no year).
-    """
-    named = {label: value for label, value in sources.items() if value is not None}
-    distinct = set(named.values())
-    if len(distinct) > 1:
-        spelled = ", ".join(f"{label}={value}" for label, value in sorted(named.items()))
-        raise InvalidEventDataError(
-            f"Conflicting birth years ({spelled}). Naming the birth year more than "
-            "once is fine, but the values have to agree."
-        )
-    if not distinct:
-        return None
-    year = distinct.pop()
-    if year < 1000:
-        raise InvalidEventDataError(f"Birth year {year} is not a four-digit year.")
-    return year
-
-
-def _next_occurrence(month: int, day: int, today: date) -> date:
-    """The next month/day on or after `today` - the start for an unknown birth year.
-
-    Skips years the date doesn't exist in, so a 02-29 birthday without a birth
-    year starts on a real leap day instead of being rejected.
-    """
-    for year in range(today.year, today.year + _MAX_YEAR_LOOKAHEAD + 1):
-        try:
-            candidate = date(year, month, day)
-        except ValueError:
-            continue
-        if candidate >= today:
-            return candidate
-    raise InvalidEventDataError(  # pragma: no cover - unreachable for a valid month/day
-        f"Could not find an upcoming {month:02d}-{day:02d}."
-    )
-
-
-def resolve_birthday_calendar(existing_names: Iterable[str]) -> str:
-    """Pick the calendar `create_birthday` writes to when the caller names none.
-
-    `BIRTHDAY_CALENDAR` normally, but `LEGACY_BIRTHDAY_CALENDAR` when that is
-    the only one of the two that exists - a server set up before the German
-    vocabulary was translated already has its birthdays there, and new entries
-    belong with them rather than in a second, near-empty calendar. When both
-    exist the English one wins (it is the documented default, and having both
-    means the migration is already under way). When neither exists the English
-    name is returned, so a fresh install creates the English calendar.
-
-    Names are compared exactly, matching how `_resolve_collection` resolves a
-    display name to a collection - a differently-cased "birthdays" would not
-    be resolvable by this name either, so treating it as a match would only
-    turn a clean "not found" into a confusing one.
-    """
-    names = set(existing_names)
-    if BIRTHDAY_CALENDAR not in names and LEGACY_BIRTHDAY_CALENDAR in names:
-        return LEGACY_BIRTHDAY_CALENDAR
-    return BIRTHDAY_CALENDAR
-
-
-def birthday_tag_for(calendar: str) -> str:
-    """The birthday tag that belongs with `calendar`.
-
-    Entries in the legacy German calendar carry the legacy German tag, so a
-    tag filter over that calendar keeps returning all of it. Every other
-    calendar - including one the caller named explicitly - gets `BIRTHDAY_TAG`.
-    """
-    return LEGACY_BIRTHDAY_TAG if calendar == LEGACY_BIRTHDAY_CALENDAR else BIRTHDAY_TAG
-
-
-def birthday_fields(
-    name: str,
-    date_text: str,
-    year: int | None = None,
-    *,
-    today: date | None = None,
-    tag: str = BIRTHDAY_TAG,
-) -> EventFields:
-    """Build the `EventFields` for one birthday entry, per the fixed convention.
-
-    - Title `"🎂 <name> (<birth year>)"`, without the parentheses when the
-      birth year is unknown.
-    - All-day, one day long, starting on the *birth* date - so the year of
-      each occurrence minus the DTSTART year is the age being celebrated.
-      With no birth year known, it starts on the next upcoming occurrence
-      instead (the series is the same either way).
-    - `FREQ=YEARLY`, tag `tag` (default "Birthday" - see `birthday_tag_for`),
-      `visibility` "private", reminders on the day and one day before.
-
-    The birth year may come from `year`, from a "YYYY-MM-DD" `date_text`, or from
-    a trailing "(1975)" in `name`; sources that disagree are an error, and a
-    birth date that hasn't happened yet is one too - the year names the year
-    of *birth*, never the year of the next celebration. A 02-29
-    birthday is kept as 02-29 (a yearly rule then only fires in leap years -
-    that is what the date says; give 03-01 or 02-28 instead if the celebration
-    should be annual).
-
-    `today` is injectable for tests; it defaults to today in the server's
-    default timezone.
-    """
-    today = today or _today_local()
-    clean_name, name_year = _birthday_name_and_year(name)
-    date_year, month, day = _birthday_month_day(date_text)
-    birth_year = _resolve_birth_year({"year": year, "date": date_year, "name": name_year})
-
-    if birth_year is None:
-        start = _next_occurrence(month, day, today)
-        title = f"{BIRTHDAY_TITLE_PREFIX} {clean_name}"
-    else:
-        try:
-            start = date(birth_year, month, day)
-        except ValueError:
-            raise InvalidEventDataError(
-                f"{birth_year} is not a leap year, so {birth_year}-02-29 does not exist."
-            ) from None
-        if start > today:
-            # The whole *date*, not just the year: "2026-10-10" passed as a
-            # birth date two months before it happens is the shape an LLM
-            # produces when it reads "birthday on October 10th" as this
-            # year's celebration, and it would claim an age of 0 next year.
-            raise InvalidEventDataError(
-                f"Birth date {start.isoformat()} is in the future. Pass the date of "
-                "birth (or leave the year out), not the date of the next celebration."
-            )
-        title = f"{BIRTHDAY_TITLE_PREFIX} {clean_name} ({birth_year})"
-
-    iso = start.isoformat()
-    return EventFields(
-        title=title,
-        start=iso,
-        end=iso,  # all-day `end` is the inclusive last day: a one-day event
-        tags=[tag],
-        visibility=BIRTHDAY_VISIBILITY,
-        recurrence=BIRTHDAY_RRULE,
-        reminders=list(BIRTHDAY_REMINDERS),
-    )
 
 
 def status_label_to_ical(label: str) -> str:
@@ -590,7 +360,7 @@ def _validate_clear(fields: EventFields, clear: tuple[str, ...]) -> None:
 def _check_start_end_consistency(event) -> None:
     """Validate DTSTART/DTEND against the *final* component state.
 
-    Runs after all sets so update_event calls that change only one of the two
+    Runs after all sets so update_events calls that change only one of the two
     are still checked against the value that stays. Both must be the same
     type (both all-day dates or both datetimes), and the end must not lie
     before the start. Note that an all-day DTEND is already stored shifted +1
@@ -622,11 +392,13 @@ def _check_start_end_consistency(event) -> None:
         )
 
 
-def apply_event_fields(event, fields: EventFields, *, own_organizer: str | None = None) -> None:
+def apply_event_fields(
+    event, fields: EventFields, *, own_organizer: str | None = None, repeated: bool = False
+) -> None:
     """Apply the given `EventFields` onto an icalendar VEVENT component in place.
 
-    Fields left as None are left untouched, which is what gives create_event
-    and update_event their "only set what's provided" semantics. Field names
+    Fields left as None are left untouched, which is what gives create_events
+    and update_events their "only set what's provided" semantics. Field names
     listed in `fields.clear` are removed from the component entirely;
     clearing and setting the same field in one call, or naming an unknown
     field (including "title" and "start", which cannot be cleared), raises
@@ -646,6 +418,9 @@ def apply_event_fields(event, fields: EventFields, *, own_organizer: str | None 
     ORGANIZER yet; passing `None` in that situation simply leaves ORGANIZER
     unset (used by the pure event_mapping unit tests, which have no principal
     to ask).
+
+    A new start takes the exception dates of a series along, and `repeated`
+    marks a second attempt, both as in `mapping.apply_task_fields`.
     """
     clear = tuple(fields.clear or ())
     _validate_clear(fields, clear)
@@ -656,6 +431,11 @@ def apply_event_fields(event, fields: EventFields, *, own_organizer: str | None 
         _, ical_name = _CLEAR_SPECS[name]
         if name == "reminders":
             event.subcomponents = [c for c in event.subcomponents if c.name != "VALARM"]
+        elif name == "recurrence":
+            # As on a task: without a rule there are no dates left to skip or add.
+            for orphaned in (ical_name, "exdate", "rdate"):
+                if orphaned is not None and orphaned in event:
+                    del event[orphaned]
         elif name == "attendees":
             # Clearing attendees leaves an ORGANIZER-with-no-ATTENDEEs behind,
             # which is meaningless clutter - drop it too.
@@ -666,6 +446,7 @@ def apply_event_fields(event, fields: EventFields, *, own_organizer: str | None 
         elif ical_name is not None and ical_name in event:
             del event[ical_name]
 
+    before = series_anchor(event)
     # The zone the event is already anchored to (read before its DTSTART is
     # replaced), so every value written below goes on the wire in that one zone
     # instead of each keeping whichever zone it happened to parse in.
@@ -690,12 +471,17 @@ def apply_event_fields(event, fields: EventFields, *, own_organizer: str | None 
             # so the stored all-day end is one day later.
             end_value = end_value + timedelta(days=1)
         _set(event, "dtend", end_value)
+    if _starts_repeating(event, fields.recurrence, before) and not names_timezone(
+        fields.start or ""
+    ):
+        _repeat_in_default_zone(event)
     if fields.location is not None:
         _set(event, "location", fields.location)
     if fields.description is not None:
         _set(event, "description", fields.description)
     if fields.tags is not None:
         _set(event, "categories", list(fields.tags))
+    change_tags(event, fields.add_tags, fields.remove_tags)
     if fields.status is not None:
         _set(event, "status", status_label_to_ical(fields.status))
     if fields.visibility is not None:
@@ -710,6 +496,10 @@ def apply_event_fields(event, fields: EventFields, *, own_organizer: str | None 
         if dtstart_prop is not None:
             anchor_val = getattr(dtstart_prop, "dt", None)
         _set(event, "rrule", _parse_rrule(fields.recurrence, anchor=anchor_val))
+    try:
+        _follow_new_start(event, before, new_rule=fields.recurrence is not None, noun="event")
+    except InvalidTaskDataError as exc:
+        raise InvalidEventDataError(str(exc)) from None
     if fields.exception_dates is not None:
         # Replace, not append: drop every existing EXDATE, then write all
         # entries as one EXDATE property with a comma-separated value list.
@@ -722,6 +512,16 @@ def apply_event_fields(event, fields: EventFields, *, own_organizer: str | None 
             exdate_values = _exdate_values(event, exdate_entries)
             _check_exdates_match_occurrences(event, exdate_entries, exdate_values)
             event.add("exdate", exdate_values)
+    try:
+        change_exdates(
+            event,
+            add=fields.add_exception_dates,
+            remove=fields.remove_exception_dates,
+            noun="event",
+            repeated=repeated,
+        )
+    except InvalidTaskDataError as exc:
+        raise InvalidEventDataError(str(exc)) from None
     if fields.url is not None:
         _set(event, "url", fields.url)
     if fields.linked_task is not None:
@@ -924,124 +724,6 @@ def _parse_attendees(component) -> list[dict[str, Any]]:
     return result
 
 
-def apply_exdate_changes(
-    event,
-    *,
-    add: list[str] | None = None,
-    remove: list[str] | None = None,
-    ignore_non_occurrences: bool = True,
-) -> dict[str, Any]:
-    """Add and/or remove exception dates on an event, keeping the rest.
-
-    The additive counterpart of `EventFields.exception_dates`, which replaces
-    the event's whole EXDATE set. Cancelling six sick days on a series that
-    already skips sixty occurrences means writing six values here instead of
-    reading and rewriting sixty-six - the reason this exists.
-
-    Removals are applied before additions, so a date named in both ends up
-    present exactly once: the second half is what the caller last asked for.
-    Both sides go through `mapping`'s resolvers, so a whole-day spec applies to
-    a timed series without the caller knowing what time it starts, and a spec
-    that names no occurrence is reported in `skipped` rather than raised - see
-    `resolve_exdate_specs` for why. `ignore_non_occurrences=False` turns that
-    tolerance off: any spec that resolves to nothing raises instead, before a
-    single value is written, for a caller who would rather be told than have a
-    typo pass as "this series does not run that day".
-
-    Returns a report, not the resulting list: `added`, `removed`, `total`
-    (exception dates on the event afterwards) and `skipped`, a list of
-    {"value", "reason"} entries. The point of the tool is that neither side of
-    the wire has to carry the full list.
-    """
-    add = list(add or [])
-    remove = list(remove or [])
-
-    start_value = _component_start(event)
-    # `is not None and`, not a plain `not isinstance`: an event without a
-    # DTSTART is not an all-day event, and `match_existing_exdates` reads it
-    # the same way. Disagreeing here would key the stored values one way and
-    # the values to drop the other, so no removal would ever match.
-    all_day = start_value is not None and not isinstance(start_value, datetime)
-    zone = _wire_zone(_component_zone(event))
-
-    kept: dict[Any, date | datetime] = {}
-    for value in _exdate_component_values(event):
-        kept.setdefault(_occurrence_key(value, all_day=all_day), value)
-    before = len(kept)
-
-    try:
-        # Both only read DTSTART/RRULE/RDATE and the stored EXDATEs, so
-        # resolving before anything is applied changes neither answer.
-        drop, skipped_pairs = match_existing_exdates(event, remove)
-        resolution = resolve_exdate_specs(event, add)
-    except InvalidTaskDataError as exc:
-        # Same re-raise as `_exdate_values`: shared resolvers, event-side error.
-        raise InvalidEventDataError(str(exc)) from None
-
-    for key in drop:
-        kept.pop(key, None)
-    removed = before - len(kept)
-
-    skipped_pairs.extend(resolution.skipped)
-    after_removal = len(kept)
-    for value in resolution.values:
-        kept.setdefault(_occurrence_key(value, all_day=all_day), value)
-    added = len(kept) - after_removal
-
-    if skipped_pairs and not ignore_non_occurrences:
-        spec, reason = skipped_pairs[0]
-        raise InvalidEventDataError(
-            f"Exception date '{spec}' changed nothing on this event: {reason}. "
-            "Pass ignore_non_occurrences=true to skip such entries instead."
-        )
-
-    if added or removed:
-        _write_exdates(event, kept.values(), zone=zone, all_day=all_day)
-    return {
-        "added": added,
-        "removed": removed,
-        "total": len(kept),
-        "skipped": [{"value": spec, "reason": reason} for spec, reason in skipped_pairs],
-    }
-
-
-def _write_exdates(event, values, *, zone, all_day: bool) -> None:
-    """Replace the event's EXDATEs with `values`, in the event's own spelling.
-
-    Every value of one EXDATE property shares that property's parameters, so
-    the datetimes are re-expressed in the event's zone first - the same rule
-    (and the same reasons) as `_exdate_values`. A set that mixes dates and
-    datetimes cannot be written under one property at all; that only happens
-    when another client left the event in that state, and it is reported
-    rather than silently coerced, because either coercion would move an
-    exception to a different moment than the one stored.
-    """
-    values = list(values)
-    if len({isinstance(value, datetime) for value in values}) > 1:
-        # Checked before sorting: the keys of a mixed set are dates and
-        # datetimes, and comparing those two raises a TypeError that says
-        # nothing about the event it came from.
-        raise InvalidEventDataError(
-            "This event's stored exception dates mix date-only and datetime values, which "
-            "cannot be written as one EXDATE property. Fix them with update_event's "
-            "exception_dates (which replaces the whole set) instead."
-        )
-    ordered = sorted(values, key=lambda value: _occurrence_key(value, all_day=all_day))
-    written = [
-        # `_as_utc` first: a floating value another client left behind means
-        # the server's default zone, the same reading `_occurrence_key` and
-        # `parse_datetime_input` give it. Calling `astimezone` on it directly
-        # would read it in the host machine's zone instead, and move the
-        # exception to a different moment on the way out.
-        _as_utc(value).astimezone(zone) if isinstance(value, datetime) else value
-        for value in ordered
-    ]
-    if "exdate" in event:
-        del event["exdate"]
-    if written:
-        event.add("exdate", written)
-
-
 def parse_vevent(component) -> dict[str, Any]:
     """Parse an icalendar VEVENT component into the server's event dict.
 
@@ -1186,61 +868,48 @@ def filter_events(
     search_text: str | None = None,
     tag: str | None = None,
     limit: int | None = None,
-    without_reminder: bool = False,
-    without_visibility: bool = False,
-    without_tags: bool = False,
-    uid_regex: str | None = None,
+    missing: list[str] | None = None,
+    linked_task: str | None = None,
 ) -> list[dict[str, Any]]:
     """Filter already-`parse_vevent`-parsed event dicts, chronologically sorted.
 
-    `search_text` is a case-insensitive substring match over title, description
-    and location (None fields are skipped). `tag` must match one tags entry
-    exactly (case-insensitively). Results are sorted by start (events
-    without a start last); `limit`, if given, must be a positive integer and
-    caps the number of results, applied last - so it returns the *earliest*
-    N matches.
-
-    `without_reminder`/`without_visibility`/`without_tags` keep only events whose
-    `reminders` list is empty / whose `visibility` is None (no readable
-    CLASS) / whose `tags` list is empty. `uid_regex` keeps only events whose
-    `uid` contains a match for the given regular expression (`re.search`,
-    case-sensitive - anchor with ^...$ for a full match; an unparsable
-    pattern raises `InvalidEventDataError`, an empty one is no filter). An
-    expanded occurrence carries its series' uid, so it matches whenever the
-    series does.
+    `search_text` is a substring match over title, description and location,
+    `tag` must match one tags entry exactly; both ignore case and the two
+    spellings of an umlaut (`mapping._fold`). `missing` keeps only events on
+    which every named field is empty (`mapping.without_values`). `linked_task`
+    keeps only events linked to that task. An empty value is no filter, as in
+    `mapping.filter_tasks`. Results are sorted by start (events without a start
+    last); `limit`, if given, must be a positive integer and is applied last,
+    so it returns the *earliest* matches.
     """
     if limit is not None and limit <= 0:
         raise InvalidEventDataError(f"limit must be greater than 0, got {limit}.")
+    try:
+        events = without_values(events, missing)
+    except InvalidTaskDataError as exc:
+        raise InvalidEventDataError(str(exc)) from None
 
-    if uid_regex:
-        try:
-            uid_pattern = re.compile(uid_regex)
-        except re.error as exc:
-            raise InvalidEventDataError(f"Invalid uid_regex '{uid_regex}': {exc}.") from exc
-        events = [event for event in events if uid_pattern.search(str(event.get("uid") or ""))]
-
-    if without_reminder:
-        events = [event for event in events if not event.get("reminders")]
-    if without_visibility:
-        events = [event for event in events if event.get("visibility") is None]
-    if without_tags:
-        events = [event for event in events if not event.get("tags")]
-
-    if search_text is not None:
-        needle = search_text.lower()
+    if linked_task:
+        events = [
+            event
+            for event in events
+            if any(link["uid"] == linked_task for link in event.get("linked_tasks") or [])
+        ]
+    if search_text:
+        needle = _fold(search_text)
         events = [
             event
             for event in events
             if any(
-                needle in value.lower()
+                needle in _fold(value)
                 for value in (event.get("title"), event.get("description"), event.get("location"))
                 if value is not None
             )
         ]
-    if tag is not None:
-        wanted = tag.lower()
+    if tag:
+        wanted = _fold(tag)
         events = [
-            event for event in events if any(t.lower() == wanted for t in event.get("tags") or [])
+            event for event in events if any(_fold(t) == wanted for t in event.get("tags") or [])
         ]
 
     events = sorted(events, key=_start_sort_key)
@@ -1292,7 +961,12 @@ def event_busy_interval(component) -> tuple[datetime, datetime] | None:
         end_value = dtend.dt
     else:
         duration = component.get("duration")
-        end_value = start_value + duration.dt if duration is not None else start_value
+        if duration is not None:
+            end_value = start_value + duration.dt
+        elif isinstance(start_value, datetime):
+            end_value = start_value
+        else:
+            end_value = start_value + timedelta(days=1)  # RFC 5545 3.6.1: the whole day
 
     def _to_instant(value: date | datetime) -> datetime:
         if isinstance(value, datetime):

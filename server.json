@@ -6,13 +6,45 @@
     "url": "https://github.com/Vando-sketch/Nextcloud-Organizer-MCP",
     "source": "github"
   },
-  "version": "0.2.2",
+  "version": "1.0.0",
   "packages": [
     {
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "nextcloud-organizer-mcp",
-      "version": "0.2.2",
+      "version": "1.0.0",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "stdio"
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "NEXTCLOUD_BASE_URL",
+          "description": "Base URL of your Nextcloud instance, e.g. https://cloud.example.com (must be https:// unless local).",
+          "isRequired": true
+        },
+        {
+          "name": "NEXTCLOUD_USERNAME",
+          "description": "Nextcloud username.",
+          "isRequired": true
+        },
+        {
+          "name": "NEXTCLOUD_APP_PASSWORD",
+          "description": "Nextcloud app password (Settings > Security > Devices & sessions), never the account password.",
+          "isRequired": true,
+          "isSecret": true
+        }
+      ]
+    },
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/vando-sketch/nextcloud-organizer-mcp:v1.0.0",
       "transport": {
         "type": "streamable-http",
         "url": "http://127.0.0.1:8000/mcp"
@@ -41,8 +73,8 @@
         },
         {
           "name": "MCP_OAUTH_PASSWORD",
-          "description": "Password for the OAuth consent page; required unless the server is bound and reached locally only.",
-          "isRequired": false,
+          "description": "Password for the OAuth consent page. Required in the container, which binds 0.0.0.0.",
+          "isRequired": true,
           "isSecret": true
         }
       ]

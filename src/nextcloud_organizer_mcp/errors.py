@@ -67,6 +67,16 @@ class ObjectMoveError(TaskMcpError):
     """
 
 
+class ReadOnlyCollectionError(TaskMcpError):
+    """Raised when Nextcloud refuses a change to a calendar, task list or note
+    this account may only read, typically one shared without write access.
+
+    For calendars and task lists Nextcloud answers such a write with HTTP 404
+    rather than 403, so it looks like a missing object although nothing is
+    missing.
+    """
+
+
 class CalendarNotFoundError(TaskMcpError):
     """Raised when the requested event calendar does not exist (or supports no VEVENTs)."""
 
@@ -96,3 +106,15 @@ class NoteNotFoundError(TaskMcpError):
 class InvalidNoteDataError(TaskMcpError):
     """Raised when note field values are rejected by the Notes API, or when
     a note tool call is missing data it needs (e.g. no fields to update)."""
+
+
+class CloudFileNotFoundError(TaskMcpError):
+    """Raised when the requested Nextcloud file or folder does not exist."""
+
+
+class FileAccessDeniedError(TaskMcpError):
+    """Raised when a path lies outside NEXTCLOUD_FILES_ALLOWED_PATHS."""
+
+
+class UnsupportedFileError(TaskMcpError):
+    """Raised when read_file is asked for a folder or a file that is not text."""

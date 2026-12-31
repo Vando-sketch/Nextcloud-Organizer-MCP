@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import dataclasses
 import functools
 import logging
@@ -9,13 +10,14 @@ import re
 import threading
 import uuid
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from datetime import date, datetime, timedelta, timezone
 from time import monotonic, sleep
 from typing import Any, NamedTuple, TypeVar
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 from zoneinfo import ZoneInfo
 
+from caldav.calendarobjectresource import Todo as DAVTodo
 from caldav.collection import Calendar as DAVCalendar
 from caldav.collection import Principal as DAVPrincipal
 from caldav.davclient import DAVClient
@@ -40,6 +42,7 @@ except ImportError:  # pragma: no cover - depends on caldav's installed backend
     from requests import exceptions as _http_errors  # type: ignore[no-redef]
 
 from . import event_mapping, mapping
+from .batch import aborted, answer, check_batch_size
 from .errors import (
     AuthenticationFailedError,
     CalendarAlreadyExistsError,
@@ -50,6 +53,7 @@ from .errors import (
     InvalidIcsDataError,
     InvalidTaskDataError,
     ObjectMoveError,
+    ReadOnlyCollectionError,
     TaskConflictError,
     TaskListAlreadyExistsError,
     TaskListNotFoundError,
@@ -61,18 +65,19 @@ from .errors import (
 logger = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
+_Fields = TypeVar("_Fields", mapping.TaskFields, event_mapping.EventFields)
 
 
-class _TaskLink(NamedTuple):
-    """One task's place in its list's hierarchy, as `_subtask_links` reads it.
+class _TaskNode(NamedTuple):
+    """One task's place in its list's hierarchy, as `_task_nodes` reads it.
 
-    `parent` is the UID its `RELATED-TO;RELTYPE=PARENT` names (None for a
-    top-level task); `title` is its SUMMARY, carried along so that reporting a
-    dangling link doesn't cost a second fetch per task.
+    `parent` is the UID its `RELATED-TO;RELTYPE=PARENT` names, None for a
+    top-level task.
     """
 
     parent: str | None
     title: str
+    status: str
 
 
 # Nextcloud stores the calendar color as "#RRGGBB" or "#RRGGBBAA" (the Apple
@@ -109,9 +114,9 @@ _COLLECTION_CACHE_TTL_SECONDS = 60.0
 # reach (see `_sync_vtimezones`). Matches `_RANGE_MAX`.
 _VTIMEZONE_HORIZON = _RANGE_MAX.date()
 
-# One tool call should stay one bounded unit of work: a caller asking to touch
-# thousands of events is better served by several calls it can check in between.
-_BATCH_UID_LIMIT = 200
+# What Nextcloud leaves as it is in the paths it returns, besides letters,
+# digits and "_.-~" (sabre/http, `encodePath`).
+_SABRE_SAFE = "()/:@"
 
 # HTTP statuses that say "the request never reached a decision" rather than
 # "the answer is no": a reverse proxy in front of Nextcloud timing out or
@@ -151,44 +156,10 @@ _PROBE_START = datetime(1970, 1, 1, tzinfo=timezone.utc)
 #   "prerequisite":  the event must happen before the task (event = parent).
 _LINK_RELTYPES: dict[str, str] = {"time_block": "PARENT", "prerequisite": "CHILD"}
 
-# The single field name `move_task`/`move_event` accept in their `clear`
-# argument. Moving an object between collections almost always changes its
-# hierarchy too (a subtask's parent stays behind in the old list), so both
-# move calls carry that one field as a shortcut - but they stay move tools,
-# not general-purpose update tools, so the rest of `mapping._CLEAR_SPECS` /
-# `event_mapping._CLEAR_SPECS` is deliberately not reachable through them.
-_MOVE_TASK_CLEARABLE = "parent_task"
-_MOVE_EVENT_CLEARABLE = "linked_task"
-
 # Runs of anything that isn't an ASCII letter/digit collapse to a single
 # hyphen, so "Groceries & Errands!" -> "groceries-errands" (leading/trailing
 # hyphens stripped separately, below).
 _SLUG_INVALID_CHARS = re.compile(r"[^a-z0-9]+")
-
-
-def _validate_move_clear(
-    clear: tuple[str, ...] | list[str],
-    allowed: str,
-    value: str | None,
-    error: type[TaskMcpError],
-) -> bool:
-    """Validate a move call's `clear` argument and report whether it clears `allowed`.
-
-    Mirrors `mapping._validate_clear` / `event_mapping._validate_clear` down to
-    the wording, but over the single field a move accepts: anything else is
-    rejected by name (pointing at the update tool that does accept it), and
-    naming the same field that this call also sets is the same contradiction
-    the update tools reject.
-    """
-    names = tuple(clear or ())
-    unknown = sorted({name for name in names if name != allowed})
-    if unknown:
-        raise error(
-            f"Unknown clear_fields entry/entries: {', '.join(unknown)}. Expected one of: {allowed}."
-        )
-    if names and value is not None:
-        raise error(f"Cannot both set and clear the same field in one call: {allowed}.")
-    return bool(names)
 
 
 def _slugify(display_name: str) -> str:
@@ -271,6 +242,14 @@ def _translate(exc: Exception) -> TaskMcpError:
                 "not have been carried out. This is usually a proxy in front of Nextcloud "
                 "rather than Nextcloud itself."
             )
+        if status == 404 and isinstance(exc, caldav_error.PutError):
+            # Nextcloud hides a read-only share behind a 404 on writes. A
+            # collection deleted since it was cached answers the same way.
+            return ReadOnlyCollectionError(
+                "Nextcloud refused this change (HTTP 404), nothing was written. The calendar "
+                "or task list is probably shared with this account read-only, or it no "
+                "longer exists."
+            )
         logger.warning("CalDAV request failed", exc_info=exc)
         return TaskMcpError("The CalDAV request failed on the Nextcloud server.")
     if isinstance(exc, (_http_errors.ConnectionError, _http_errors.Timeout)):
@@ -282,6 +261,11 @@ def _translate(exc: Exception) -> TaskMcpError:
         return ConnectionFailedError("A network error occurred talking to Nextcloud.")
     logger.warning("Unexpected error talking to Nextcloud", exc_info=exc)
     return TaskMcpError("An unexpected error occurred talking to Nextcloud.")
+
+
+def _translated(exc: Exception) -> TaskMcpError:
+    """`_translate`, for an exception that may be translated already."""
+    return exc if isinstance(exc, TaskMcpError) else _translate(exc)
 
 
 def _dav_error_status(exc: Exception) -> int | None:
@@ -368,62 +352,31 @@ def _retry_transient(fn: Callable[[], _T]) -> _T:
 
 
 @dataclasses.dataclass(frozen=True)
-class _BatchKind:
-    """Everything that differs between the event batches and the task batches.
+class _Kind:
+    """Everything that differs between tasks and events in the shared code below.
 
-    The batch machinery itself (dedup, the UID limit, resolving the collection
-    once, the partial-failure report) is identical for both, so it lives in
-    `_batch_over_uids` and is handed one of the two instances below rather than
-    being written twice.
-
-    `component` is the CalDAV component kind the collection must support;
-    `name_key` is what the returned envelope calls the collection, matching the
-    parameter name the tool takes; `uids_param` and `noun` only appear in error
-    messages, and `invalid_error` is the kind-specific `InvalidTaskDataError` /
-    `InvalidEventDataError` used both for rejecting the UID list up front and
-    for recognizing a patch that doesn't fit one particular object.
+    `component` is the CalDAV component the collection must support. A parsed
+    object is returned under `rows_key` and names its collection under
+    `collection_key`, the words the tools use. `param` names the input holding
+    the batch, for error messages. `invalid_error` marks a failure that
+    concerns one object only.
     """
 
     component: str
-    name_key: str
-    uids_param: str
+    rows_key: str
+    collection_key: str
+    param: str
     noun: str
     invalid_error: type[TaskMcpError]
+    not_found_error: type[TaskMcpError]
 
 
-_EVENT_BATCH = _BatchKind("VEVENT", "calendar_name", "event_uids", "Event", InvalidEventDataError)
-_TASK_BATCH = _BatchKind("VTODO", "list_name", "task_uids", "Task", InvalidTaskDataError)
-
-
-def _aborted_batch(
-    cause: TaskMcpError,
-    kind: _BatchKind,
-    uid: str,
-    results: list[dict[str, Any]],
-    unique_uids: list[str],
-) -> TaskMcpError:
-    """Re-raise a call-scoped failure with what the batch had already done.
-
-    Some failures are worth stopping for - the server is unreachable, the
-    credentials are wrong, a write keeps failing however often it is retried.
-    Continuing through 200 UIDs would then just produce 200 copies of the same
-    error, slowly.
-
-    But an exception carries no `results`, and "which of the thirteen went
-    through?" is the exact question a half-finished migration leaves behind. So
-    the report is folded into the message: what stopped it, where, and which
-    UIDs are still to do. The class is kept, so callers that distinguish e.g.
-    an authentication failure still can.
-    """
-    # `results` has no entry for the UID that is failing right now, so the slice
-    # starts at it: it and everything after it still needs doing.
-    still_to_do = unique_uids[len(results) :]
-    done = [entry["uid"] for entry in results if entry["status"] == "ok"]
-    noun = kind.noun.lower()
-    detail = f"{cause} Stopped at {noun} '{uid}': {len(done)} of {len(unique_uids)} were done"
-    detail += f" ({', '.join(done)})." if done else "."
-    detail += f" Still to do: {', '.join(still_to_do)}. Re-run with those once the cause is gone."
-    return type(cause)(detail)
+_TASK = _Kind(
+    "VTODO", "tasks", "list", "task_uids", "task", InvalidTaskDataError, TaskNotFoundError
+)
+_EVENT = _Kind(
+    "VEVENT", "events", "calendar", "event_uids", "event", InvalidEventDataError, EventNotFoundError
+)
 
 
 # ----------------------------------------------------------------------
@@ -550,11 +503,11 @@ def _trashbin_report_body() -> str:
 
 def _collection_props_propfind_body() -> str:
     """PROPFIND body requesting the per-collection properties this bridge
-    caches (resource type, display name, supported component set, color) for
-    every calendar in one Depth-1 request over the calendar-home-set.
+    caches (resource type, display name, supported component set, color,
+    privileges) for every calendar in one Depth-1 request over the calendar-home-set.
 
-    caldav's own Depth-1 listing (`CALENDAR_LIST_PROPS`) already fetches this
-    exact set but discards everything except the display name when it rebuilds
+    caldav's own Depth-1 listing (`CALENDAR_LIST_PROPS`) already fetches most
+    of this set but discards everything except the display name when it rebuilds
     its `Calendar` objects, so `get_supported_components()` and the
     calendar-color `get_properties()` each re-issue a PROPFIND *per calendar* -
     an O(N) round-trip cascade on every listing. Reading it once here and
@@ -570,6 +523,7 @@ def _collection_props_propfind_body() -> str:
     etree.SubElement(prop, _clark(_DAV_NS, "displayname"))
     etree.SubElement(prop, _clark(_CALDAV_NS, "supported-calendar-component-set"))
     etree.SubElement(prop, _clark(_ICAL_NS, "calendar-color"))
+    etree.SubElement(prop, _clark(_DAV_NS, "current-user-privilege-set"))
     return etree.tostring(root, xml_declaration=True, encoding="UTF-8").decode("utf-8")
 
 
@@ -604,6 +558,30 @@ def _parse_supported_components(prop_el: Any) -> set[str]:
             if name:
                 components.add(name)
     return components
+
+
+# Any one of these lets the account change the objects in a collection.
+# `write-properties` is deliberately absent: Nextcloud grants it on read-only
+# shares too, for the sharee's own display name and color.
+_WRITE_PRIVILEGES = frozenset({"all", "write", "write-content", "bind", "unbind"})
+
+
+def _parse_read_only(prop_el: Any) -> bool | None:
+    """Whether a `current-user-privilege-set` element grants no write access.
+
+    None when the server didn't report any privileges, so "unknown" is never
+    presented as "writable".
+    """
+    if prop_el is None:
+        return None
+    granted = {
+        _local_name(child.tag)
+        for privilege in prop_el.findall(_clark(_DAV_NS, "privilege"))
+        for child in privilege
+    }
+    if not granted:
+        return None
+    return not granted & _WRITE_PRIVILEGES
 
 
 def _iter_multistatus_responses(
@@ -727,20 +705,22 @@ def _derive_title_and_type(ics_text: str | None) -> tuple[str | None, str | None
     return None, None
 
 
-def _zone_preserving_isoformat(value: datetime) -> str:
-    """Render a datetime so that parsing it back keeps its zone, not just its offset.
+def _deleted_collections_body() -> str:
+    """PROPFIND body for finding whole calendars/task lists in the trash.
 
-    `EventFields` takes strings, so anything handed to it internally
-    (`create_event_from_task`) has to survive a second trip through
-    `mapping.parse_datetime_input`. `isoformat()` writes a numeric offset,
-    which names an instant but no zone - the event would end up pinned to a UTC
-    instant instead of anchored to the zone its start was resolved in. The
-    "<naive datetime> <IANA name>" form that same parser accepts keeps it.
+    Nextcloud keeps a deleted collection in the calendar home and marks it with
+    the resource type `{nc}deleted-calendar`, unlike single deleted objects,
+    which move to `trashbin/objects/`.
     """
-    zone = value.tzinfo
-    if isinstance(zone, ZoneInfo):
-        return f"{value.replace(tzinfo=None).isoformat()} {zone.key}"
-    return value.isoformat()
+    root = etree.Element(
+        _clark(_DAV_NS, "propfind"), nsmap={"d": _DAV_NS, "c": _CALDAV_NS, "nc": _NC_NS}
+    )
+    prop = etree.SubElement(root, _clark(_DAV_NS, "prop"))
+    etree.SubElement(prop, _clark(_DAV_NS, "resourcetype"))
+    etree.SubElement(prop, _clark(_DAV_NS, "displayname"))
+    etree.SubElement(prop, _clark(_CALDAV_NS, "supported-calendar-component-set"))
+    etree.SubElement(prop, _clark(_NC_NS, "deleted-at"))
+    return etree.tostring(root, xml_declaration=True, encoding="UTF-8").decode("utf-8")
 
 
 def _dedup_strings(values: list[str] | None) -> list[str] | None:
@@ -767,7 +747,7 @@ def _instance_markers(obj: Any, component: str) -> Counter[str] | None:
     A recurring event or task is not one component but a master plus one
     VEVENT/VTODO per RECURRENCE-ID override, all inside the same VCALENDAR.
     A UID lookup can't tell those apart: it resolves as long as *any* of them
-    survived a write. `_move_object` compares these markers before deleting a
+    survived a write. `_move_one` compares these markers before deleting a
     source, so a server that silently dropped override instances during the
     copy is caught instead of costing the original.
 
@@ -822,6 +802,75 @@ def _recurrence_marker(prop: Any) -> str:
         return str(prop)
 
 
+def _as_tasks_app_id(name: str) -> str:
+    """Name a list or task file in an address of the Tasks app.
+
+    The app decodes the name once and compares it with the one in the server's
+    answers, which is still encoded, in the spelling of sabre/http's
+    `encodePath`. So the name is spelled like that and then encoded again.
+    """
+    spelled = re.sub(
+        r"%[0-9A-F]{2}", lambda code: code[0].lower(), quote(unquote(name), safe=_SABRE_SAFE)
+    )
+    return quote(spelled, safe="")
+
+
+def _exception_date_specs(fields: mapping.TaskFields | event_mapping.EventFields) -> list[str]:
+    return [
+        *(fields.exception_dates or ()),
+        *(fields.add_exception_dates or ()),
+        *(fields.remove_exception_dates or ()),
+    ]
+
+
+def _without_exception_dates(fields: _Fields) -> _Fields:
+    """The patch as far as it can be checked without the series it is for.
+
+    An empty `exception_dates` still conflicts with clearing the field.
+    """
+    return dataclasses.replace(
+        fields,
+        exception_dates=None if fields.exception_dates is None else [],
+        add_exception_dates=None,
+        remove_exception_dates=None,
+    )
+
+
+def _vtimezone(zone: ZoneInfo) -> Timezone:
+    """The VTIMEZONE of a zone, in a form that Nextcloud's own apps read correctly.
+
+    `icalendar` lists the clock changes in one long RDATE line. The library in
+    Nextcloud's Calendar and Tasks apps (ical.js) reads only the first date of
+    each RDATE line, and leaves out DTSTART if there is any. So an event in
+    another zone than the viewer's was drawn an hour off for half of the year.
+    Here every change gets a line of its own.
+
+    `icalendar` also gives the change to daylight saving time by the clock
+    after it, where RFC 5545 wants the clock before it.
+    """
+    vtimezone = Timezone.from_tzinfo(zone, tzid=zone.key, last_date=_VTIMEZONE_HORIZON)
+    for part in vtimezone.subcomponents:
+        skipped = max(part.TZOFFSETTO - part.TZOFFSETFROM, timedelta(0))
+        more = part.pop("RDATE", None)
+        changes = [part.DTSTART, *(entry.dt for entry in (more.dts if more else []))]
+        changes = [change - skipped for change in changes]
+        part.DTSTART = changes[0]
+        if more:
+            for change in changes:
+                part.add("RDATE", [change])
+    return vtimezone
+
+
+def _is_outdated_vtimezone(component: Any) -> bool:
+    """Whether this is a VTIMEZONE from before 1.0.0, see `_vtimezone`."""
+    if component.name != "VTIMEZONE" or not str(component.get("COMMENT", "")).startswith(
+        "This timezone only works from"
+    ):
+        return False
+    lists = [part["RDATE"] for part in component.subcomponents if "RDATE" in part]
+    return any(not isinstance(dates, list) and len(dates.dts) > 1 for dates in lists)
+
+
 def _sync_vtimezones(vcal: Calendar, component: Any) -> None:
     """Ensure `vcal` has a VTIMEZONE for every IANA zone `component` uses.
 
@@ -831,18 +880,19 @@ def _sync_vtimezones(vcal: Calendar, component: Any) -> None:
     out on the wire as e.g. `DTSTART;TZID=Europe/Berlin:...`. Per RFC 5545
     3.6.5, a TZID referenced like that needs a matching VTIMEZONE component
     in the same VCALENDAR, or other clients can't resolve it - this builds
-    one (via `icalendar.Timezone.from_tzinfo`) for each such zone and adds
-    it to `vcal`, skipping any TZID `vcal` already has (mirroring
-    `export_calendar`'s `seen_tzids` de-dup pattern).
+    one (`_vtimezone`) for each such zone and adds it to `vcal`, skipping any
+    TZID `vcal` already has (mirroring `export_calendar`'s `seen_tzids` de-dup
+    pattern). One that an older version of this server wrote is replaced.
 
     `icalendar` writes the zone's transitions as an explicit RDATE list rather
     than as a recurrence rule, and stops at 2038-01-01 unless told otherwise;
     a client reading such a component applies the last observance it finds to
     every later date, so a weekly event's summer occurrences would come out an
     hour off from 2038 on. The list is therefore generated up to
-    `_VTIMEZONE_HORIZON` instead, at a cost of about 2 KB per written event -
+    `_VTIMEZONE_HORIZON` instead, at a cost of a few KB per written event -
     the same horizon `_RANGE_MAX` already treats as "far enough".
     """
+    vcal.subcomponents = [c for c in vcal.subcomponents if not _is_outdated_vtimezone(c)]
     seen_tzids = {str(c.get("TZID", "")) for c in vcal.subcomponents if c.name == "VTIMEZONE"}
     zones: dict[str, ZoneInfo] = {}
     # "due" is the VTODO counterpart of "dtend": since finding 5.7,
@@ -869,36 +919,55 @@ def _sync_vtimezones(vcal: Calendar, component: Any) -> None:
             continue
         # Inserted at the front (not appended) so a VTIMEZONE always precedes
         # any VEVENT/VTODO already in `vcal` - required by RFC 5545 3.6.5,
-        # and `update_event` syncs onto a component already carrying its
-        # VEVENT, unlike `create_event`'s empty `vcal`.
-        vcal.subcomponents.insert(
-            0, Timezone.from_tzinfo(zone, tzid=tzid, last_date=_VTIMEZONE_HORIZON)
-        )
+        # and `update_events` syncs onto a component already carrying its
+        # VEVENT, unlike the empty `vcal` of `_as_ical`.
+        vcal.subcomponents.insert(0, _vtimezone(zone))
         seen_tzids.add(tzid)
 
 
-def _apply_task_patch(todo_obj: Any, fields: mapping.TaskFields) -> None:
-    """Write `fields` onto a fetched task object and save it back.
+def _master(obj: Any) -> Any:
+    """The component of a stored object that stands for the whole series.
 
-    The patch goes on the *series master*, not on whatever component caldav
-    happens to hand back as `icalendar_component`: a recurring task's file also
-    holds its RECURRENCE-ID overrides, and patching one of those would change a
-    single occurrence while the caller asked to change the task.
-
-    Shared by `update_task` and `update_tasks` so the two cannot drift apart,
-    and written to be re-runnable: every field here is set rather than
-    appended, so a retry after a lost response lands on the same result.
+    The file of a repeating task or event may also hold RECURRENCE-ID
+    overrides, and caldav's `icalendar_component` is whichever component comes
+    first. Reading or patching an override would answer for a single date while
+    the caller asked about the series.
     """
-    master = None
-    for component in todo_obj.icalendar_instance.walk("VTODO"):
+    first = obj.icalendar_component
+    if "recurrence-id" not in first:
+        return first
+    for component in obj.icalendar_instance.walk(first.name):
         if "recurrence-id" not in component:
-            master = component
-            break
-    if master is None:
-        master = todo_obj.icalendar_component
-    mapping.apply_task_fields(master, fields)
-    _sync_vtimezones(todo_obj.icalendar_instance, master)
-    todo_obj.save()
+            return component
+    return first
+
+
+def _as_ical(component: Any) -> str:
+    """Wrap a new component into the text of a calendar object."""
+    vcal = Calendar()
+    vcal.add("prodid", "-//nextcloud-organizer-mcp//EN")
+    vcal.add("version", "2.0")
+    _sync_vtimezones(vcal, component)
+    vcal.add_component(component)
+    return vcal.to_ical().decode("utf-8")
+
+
+def _named(entries: Iterable[str], limit: int = 20) -> str:
+    """Join names for an error message, cutting a long list."""
+    names = list(entries)
+    more = len(names) - limit
+    return ", ".join(names[:limit]) + (f" and {more} more" if more > 0 else "")
+
+
+def _reject_empty_patch(
+    fields: mapping.TaskFields | event_mapping.EventFields, error: type[TaskMcpError]
+) -> None:
+    values = [getattr(fields, f.name) for f in dataclasses.fields(fields) if f.name != "clear"]
+    if not fields.clear and all(value is None for value in values):
+        raise error(
+            "Nothing to change. Set at least one value (empty ones are ignored), or name a "
+            "field in clear_fields."
+        )
 
 
 def _reject_occurrence_uid(task_uid: str) -> None:
@@ -930,7 +999,16 @@ def _reject_occurrence_uid(task_uid: str) -> None:
 class CalDavService:
     """Holds one reused CalDAV connection and exposes task CRUD operations on it."""
 
-    def __init__(self, url: str, username: str, password: str, timeout: int = 30) -> None:
+    def __init__(
+        self,
+        url: str,
+        username: str,
+        password: str,
+        timeout: int = 30,
+        link_base: str | None = None,
+    ) -> None:
+        # Where `nextcloud_link` points to, or None to return no links.
+        self._link_base = link_base.rstrip("/") if link_base else None
         self._client = DAVClient(
             url=url,
             username=username,
@@ -1190,7 +1268,8 @@ class CalDavService:
 
     def _fetch_collection_meta(self) -> dict[str, dict[str, Any]]:
         """One Depth-1 PROPFIND over the calendar-home-set, parsed into
-        `{normalized href: {"components": set, "color": str|None}}`.
+        `{normalized href: {"components": set, "color": str|None,
+        "read_only": bool|None}}`.
 
         Best-effort: any failure (non-Nextcloud layout, transient error,
         unparseable response) yields an empty map rather than raising, so
@@ -1213,6 +1292,9 @@ class CalDavService:
                     ),
                     "color": (
                         color_el.text.strip() if color_el is not None and color_el.text else None
+                    ),
+                    "read_only": _parse_read_only(
+                        props.get(_clark(_DAV_NS, "current-user-privilege-set"))
                     ),
                 }
         except Exception:
@@ -1255,6 +1337,41 @@ class CalDavService:
     def _collection_meta_for(self, calendar: DAVCalendar) -> dict[str, Any] | None:
         return self._get_collection_meta().get(_normalize_collection_href(str(calendar.url)))
 
+    def _read_only(self, calendar: DAVCalendar) -> bool | None:
+        """True if this account may only read `calendar`, None if unknown."""
+        meta = self._collection_meta_for(calendar)
+        return meta["read_only"] if meta is not None else None
+
+    def _delete_object(self, obj: Any) -> None:
+        """DELETE one task/event, raising if the server kept it.
+
+        caldav's own `obj.delete()` counts a 404 as success ("gone either
+        way"). Nextcloud also answers 404 when it *refuses* to delete from a
+        read-only share, so that would report a deletion that never happened
+        (#107). Only a 404 costs the extra request to tell the two apart.
+        """
+        url = str(obj.url)
+        status = self._require_delete_answer(self._client.delete(url))
+        if status != 404:
+            return
+        if self._require_delete_answer(self._client.request(url, "GET")) == 404:
+            return
+        raise ReadOnlyCollectionError(
+            "Nextcloud refused to delete this (HTTP 404), it still exists. The calendar or "
+            "task list is probably shared with this account read-only."
+        )
+
+    @staticmethod
+    def _require_delete_answer(response: Any) -> int:
+        """The status of a request made while deleting, if it settles anything.
+
+        Raised in the "<status> <reason>" form `_dav_error_status` reads, so a
+        gateway error stays retryable in a batch.
+        """
+        if response.status in (200, 204, 404):
+            return response.status
+        raise caldav_error.DeleteError(f"{response.status} {response.reason or 'error'}")
+
     def _supported_components(self, calendar: DAVCalendar) -> set[str]:
         """`calendar`'s advertised component set, from the batched metadata.
 
@@ -1292,10 +1409,70 @@ class CalDavService:
     def _kind_label(component: str) -> str:
         return "calendar" if component == "VEVENT" else "task list"
 
-    def _not_found(self, name: str, component: str) -> TaskMcpError:
+    def _collection_name(self, calendar: DAVCalendar) -> str:
+        return calendar.get_display_name() or str(calendar.url)
+
+    def _not_found(
+        self, name: str, component: str, available: Iterable[DAVCalendar] | None = None
+    ) -> TaskMcpError:
+        """The kind-specific not-found error, naming what does exist if given."""
+        hint = ""
+        if available is not None:
+            names = sorted({self._collection_name(c) for c in available}, key=str.casefold)
+            hint = f" Available: {_named(names, 50)}." if names else " There are none."
         if component == "VEVENT":
-            return CalendarNotFoundError(f"Calendar '{name}' was not found.")
-        return TaskListNotFoundError(f"Task list '{name}' was not found.")
+            return CalendarNotFoundError(f"Calendar '{name}' was not found.{hint}")
+        return TaskListNotFoundError(f"Task list '{name}' was not found.{hint}")
+
+    @staticmethod
+    def _matching(name: str, candidates: Iterable[DAVCalendar]) -> list[DAVCalendar]:
+        """The candidates `name` may mean: exact matches, else those ignoring case.
+
+        An exact match always wins, so with two lists "groceries" and
+        "Groceries" each stays reachable under its own name. More than one
+        result means the name is ambiguous, and callers refuse it rather than
+        guess.
+        """
+        candidates = list(candidates)
+        exact = [c for c in candidates if c.get_display_name() == name]
+        if exact:
+            return exact
+        folded = mapping._fold(name.strip())
+        return [c for c in candidates if mapping._fold(c.get_display_name() or "") == folded]
+
+    def _ambiguous(self, name: str, component: str, matches: list[DAVCalendar]) -> TaskMcpError:
+        kind = self._kind_label(component)
+        names = sorted({self._collection_name(c) for c in matches})
+        if len(names) > 1:
+            return TaskMcpError(
+                f"'{name}' fits several {kind}s: {_named(names)}. Use the exact name."
+            )
+        return TaskMcpError(
+            f"Multiple {kind}s are named '{names[0]}', which is ambiguous. "
+            f"Rename the {kind}s in Nextcloud so each has a distinct name, or "
+            "use a different, unambiguous name."
+        )
+
+    def _refuse_taken_name(
+        self,
+        name: str,
+        component: str,
+        error: type[TaskMcpError],
+        *,
+        own: DAVCalendar | None = None,
+    ) -> None:
+        """Refuse a name another collection of this kind has, ignoring case.
+
+        Two lists that differ only in case are legal in Nextcloud, but then a
+        slightly misspelled name silently means the other one.
+        """
+        folded = mapping._fold(name)
+        for calendar in self._list_collections():
+            if calendar is own or not self._supports_component(calendar, component):
+                continue
+            existing = calendar.get_display_name() or ""
+            if mapping._fold(existing) == folded:
+                raise error(f"A {self._kind_label(component)} named '{existing}' already exists.")
 
     def _resolve_collection(self, name: str, component: str) -> DAVCalendar:
         """Resolve a display name to a collection supporting `component`, freshly.
@@ -1303,28 +1480,16 @@ class CalDavService:
         Nextcloud keeps task lists (VTODO) and event calendars (VEVENT) side
         by side under `/calendars/<user>/`, so resolution filters by
         component support - asking for the task list "Personal" must not
-        return an events-only calendar of the same name. Raises the
-        kind-specific not-found error if nothing matches, or a generic
-        `TaskMcpError` if more than one does - a duplicate display name is
-        genuinely ambiguous, so callers are told to rename rather than have
-        the server silently pick one (A3).
+        return an events-only calendar of the same name. See `_matching` for
+        how a name is compared. Raises the kind-specific not-found error if
+        nothing matches, or a generic `TaskMcpError` if more than one does.
         """
-        calendars = self._list_collections()
-
-        matches = [
-            c
-            for c in calendars
-            if c.get_display_name() == name and self._supports_component(c, component)
-        ]
+        candidates = [c for c in self._list_collections() if self._supports_component(c, component)]
+        matches = self._matching(name, candidates)
         if not matches:
-            raise self._not_found(name, component)
+            raise self._not_found(name, component, candidates)
         if len(matches) > 1:
-            kind = self._kind_label(component)
-            raise TaskMcpError(
-                f"Multiple {kind}s are named '{name}', which is ambiguous. "
-                f"Rename the {kind}s in Nextcloud so each has a distinct name, or "
-                "use a different, unambiguous name."
-            )
+            raise self._ambiguous(name, component, matches)
         return matches[0]
 
     def _cache_collection(
@@ -1341,31 +1506,21 @@ class CalDavService:
         self._calendar_cache[(component, name)] = (calendar, fetched_at)
 
     def _resolve_target_collection(self, name: str, component: str) -> DAVCalendar:
-        """Resolve target collection by name, validating component support.
+        """`_resolve_collection` for the target of a move.
 
-        Raises kind-specific not-found error if no collection with `name` exists,
-        or a speaking error naming both target and component kind if it exists but
-        does not support `component`.
+        A collection of that name which exists but cannot hold this kind of
+        object gets an error that says so.
         """
-        calendars = self._list_collections()
-        same_name = [c for c in calendars if c.get_display_name() == name]
-        if not same_name:
-            raise self._not_found(name, component)
-
-        matches = [c for c in same_name if self._supports_component(c, component)]
-        if not matches:
+        try:
+            calendar = self._resolve_collection(name, component)
+        except (CalendarNotFoundError, TaskListNotFoundError):
+            others = self._matching(name, self._list_collections())
+            if not others:
+                raise
             kind_plural = "events" if component == "VEVENT" else "tasks"
-            kind_label = "Calendar" if component == "VEVENT" else "Task list"
-            raise TaskMcpError(f"{kind_label} '{name}' does not accept {kind_plural}.")
-
-        if len(matches) > 1:
-            kind = self._kind_label(component)
             raise TaskMcpError(
-                f"Multiple {kind}s are named '{name}', which is ambiguous. "
-                f"Rename the {kind}s in Nextcloud so each has a distinct name, or "
-                "use a different, unambiguous name."
-            )
-        calendar = matches[0]
+                f"'{self._collection_name(others[0])}' does not accept {kind_plural}."
+            ) from None
         self._cache_collection(component, name, calendar)
         return calendar
 
@@ -1415,28 +1570,57 @@ class CalDavService:
             calendar = self._resolve_and_cache(name, component)
             return fn(calendar)
 
-    def _with_calendar(self, list_name: str, fn: Callable[[DAVCalendar], _T]) -> _T:
-        """Task-list flavour of `_with_collection`, kept for the VTODO call sites."""
-        return self._with_collection(list_name, "VTODO", fn)
-
     def _resolve_collection_any(self, name: str) -> DAVCalendar:
         """Resolve `name` to a collection of either kind (task list or event calendar).
 
         Used by the cross-cutting Nextcloud features below (sharing, ICS
-        export/import) that operate identically on both kinds. Tries the
-        VEVENT-supporting collections first, then VTODO; an ambiguous name
-        found within either kind is raised immediately - matching
-        `_resolve_collection`'s "don't guess" stance - rather than silently
-        falling through to try the other kind.
+        export/import) that operate identically on both kinds. Prefers an event
+        calendar where a task list has the very same name; an ambiguous name
+        within one kind is refused.
         """
-        try:
-            return self._resolve_collection(name, "VEVENT")
-        except (CalendarNotFoundError, TaskListNotFoundError):
-            pass
-        try:
-            return self._resolve_collection(name, "VTODO")
-        except (CalendarNotFoundError, TaskListNotFoundError) as exc:
-            raise TaskMcpError(f"Calendar or task list '{name}' was not found.") from exc
+        collections = self._list_collections()
+        matches = self._matching(name, collections)
+        for component in ("VEVENT", "VTODO"):
+            of_kind = [c for c in matches if self._supports_component(c, component)]
+            if len(of_kind) > 1:
+                raise self._ambiguous(name, component, of_kind)
+            if of_kind:
+                return of_kind[0]
+        names = sorted({self._collection_name(c) for c in collections}, key=str.casefold)
+        raise TaskMcpError(
+            f"Calendar or task list '{name}' was not found. Available: {_named(names, 50)}."
+        )
+
+    def _row(self, kind: _Kind, calendar: DAVCalendar, component: Any, url: Any) -> dict[str, Any]:
+        """Parse one stored object into the dict every tool returns for it.
+
+        `url` is the object's address on the server; with links turned on it
+        becomes `nextcloud_link`. None (a deleted object) leaves the link out.
+        """
+        if kind is _TASK:
+            row = mapping.parse_vtodo(component)
+        else:
+            row = event_mapping.parse_vevent(component)
+        row[kind.collection_key] = self._collection_name(calendar)
+        if self._link_base is not None and url is not None:
+            row["nextcloud_link"] = self._object_link(kind, str(url))
+        return row
+
+    def _object_link(self, kind: _Kind, url: str) -> str:
+        """The address that opens a task or event in Nextcloud's own web app.
+
+        The same two forms Nextcloud's unified search links to: the Tasks app
+        by calendar and file name, the Calendar app by the base64 form of the
+        object's DAV path. A repeating event opens at its next date. The app
+        can open a given date too, but answers "Event does not exist" for
+        series that version 0.2.2 wrote, see `_vtimezone`.
+        """
+        path = urlsplit(url).path
+        if kind is _EVENT:
+            object_id = quote(base64.b64encode(path.encode()).decode(), safe="")
+            return f"{self._link_base}/index.php/apps/calendar/edit/{object_id}"
+        collection, name = (_as_tasks_app_id(part) for part in path.rstrip("/").split("/")[-2:])
+        return f"{self._link_base}/index.php/apps/tasks/calendars/{collection}/tasks/{name}"
 
     def _dav_request(
         self,
@@ -1477,8 +1661,8 @@ class CalDavService:
     def _trashbin_restore_url(self) -> Any:
         return self._client.url.join(f"calendars/{self._username}/trashbin/restore/")
 
-    def list_task_lists(self) -> list[dict[str, str]]:
-        """Return all VTODO-supporting calendars on the account as {"name", "url"} dicts.
+    def list_task_lists(self) -> list[dict[str, Any]]:
+        """Return all VTODO-supporting calendars as {"name", "read_only"} dicts.
 
         Event-only calendars (VEVENT, e.g. Nextcloud's default "Personal"
         calendar) are excluded - they live in the same DAV namespace but
@@ -1487,80 +1671,77 @@ class CalDavService:
         counterpart.
         """
         with self._lock:
-            calendars = self._list_collections()
-
-            calendars = [c for c in calendars if self._supports_component(c, "VTODO")]
-            names = [calendar.get_display_name() or str(calendar.url) for calendar in calendars]
-            name_counts: dict[str, int] = {}
-            for name in names:
-                name_counts[name] = name_counts.get(name, 0) + 1
-            # Populate the resolution cache opportunistically (A3), but only
-            # for names that are actually unambiguous - caching one of
-            # several same-named calendars would silently hide the
-            # ambiguity that `_resolve_collection` is supposed to surface.
-            for calendar, name in zip(calendars, names, strict=True):
-                if name_counts[name] == 1:
-                    self._cache_collection(
-                        "VTODO", name, calendar, fetched_at=self._collections_fetched_at
-                    )
-
             return [
-                {"name": name, "url": str(calendar.url)}
-                for calendar, name in zip(calendars, names, strict=True)
+                {"name": self._collection_name(calendar), "read_only": self._read_only(calendar)}
+                for calendar in self._task_lists()
             ]
 
-    def create_task_list(self, display_name: str) -> dict[str, str]:
-        """Create a new Nextcloud task list (a CalDAV calendar collection supporting VTODO).
+    def create_task_list(self, name: str) -> dict[str, Any]:
+        """Create a task list, refusing a name that is taken (ignoring case)."""
+        return self._create_collection(name, None, "VTODO")
+
+    def _create_collection(self, name: str, color: str | None, component: str) -> dict[str, Any]:
+        """Create a task list or event calendar and return its listing entry.
 
         The collection id (the last path segment of its URL) is derived from
-        `display_name` via `_slugify` rather than left to caldav's own
-        default (a random UUID) - a human still has to look at this URL in
-        Nextcloud's web UI or a CalDAV client, so a readable id is worth
-        generating deliberately.
-
-        A display-name conflict (another list already has this exact name,
-        checked proactively via `principal.calendars()` before the
-        server-side create) is rejected rather than silently handled,
-        mirroring `_resolve_collection`'s "don't guess" stance on ambiguous
-        names. A collision of the generated collection *id*, by contrast, is
-        dodged automatically - see `_make_collection`.
-
-        Returns:
-            {"name": display name, "url": internal CalDAV URL} for the new
-            list, matching one entry of `list_task_lists`'s return value.
+        the name via `_slugify` rather than left to caldav's own default (a
+        random UUID) - a human still has to look at this URL in Nextcloud's web
+        UI or a CalDAV client. A collision of that id, unlike one of the name,
+        is dodged automatically, see `_make_collection`.
         """
-        if not display_name or not display_name.strip():
-            raise InvalidTaskDataError("display_name is required to create a task list.")
-
-        slug = _slugify(display_name)
+        is_list = component == "VTODO"
+        kind = self._kind_label(component)
+        invalid = InvalidTaskDataError if is_list else InvalidEventDataError
+        conflict = TaskListAlreadyExistsError if is_list else CalendarAlreadyExistsError
+        if not name or not name.strip():
+            raise invalid(f"name is required to create a {kind}.")
+        self._check_color(color)
 
         with self._lock:
             # Fresh list for the conflict check - a stale cache must not let a
             # name that already exists slip through as "available".
-            existing = self._list_collections(fresh=True)
+            self._list_collections(fresh=True)
             principal = self._get_principal()
-
-            if any(
-                calendar.get_display_name() == display_name
-                and self._supports_component(calendar, "VTODO")
-                for calendar in existing
-            ):
-                raise TaskListAlreadyExistsError(
-                    f"A task list named '{display_name}' already exists."
-                )
-
+            self._refuse_taken_name(name, component, conflict)
             calendar = self._make_collection(
                 principal,
-                display_name,
-                slug,
-                component="VTODO",
-                conflict_error=TaskListAlreadyExistsError,
-                kind="task list",
+                name,
+                _slugify(name),
+                component=component,
+                conflict_error=conflict,
+                kind=kind,
+            )
+            self._set_collection_props(calendar, name=None, color=color)
+            self._cache_collection(component, name, calendar, fetched_at=monotonic())
+            return {"name": name} if color is None else {"name": name, "color": color}
+
+    @staticmethod
+    def _check_color(color: str | None) -> None:
+        if color is not None and not _COLOR_RE.match(color):
+            raise InvalidEventDataError(
+                f"color must look like '#RRGGBB' (or '#RRGGBBAA'), got '{color}'."
             )
 
-            self._invalidate_collection_caches()
-            self._cache_collection("VTODO", display_name, calendar, fetched_at=monotonic())
-            return {"name": display_name, "url": str(calendar.url)}
+    def _set_collection_props(
+        self, calendar: DAVCalendar, *, name: str | None, color: str | None
+    ) -> None:
+        """Write a collection's display name and/or color, dropping every cache.
+
+        A name can be cached under another spelling than the one a caller used
+        here, so the name cache is emptied as a whole. Call under `_lock`.
+        """
+        props: list[Any] = []
+        if name is not None:
+            props.append(dav.DisplayName(name))
+        if color is not None:
+            props.append(ical_elements.CalendarColor(color))
+        if props:
+            try:
+                calendar.set_properties(props)
+            except Exception as exc:
+                raise _translate(exc) from exc
+        self._calendar_cache.clear()
+        self._invalidate_collection_caches()
 
     def _make_collection(
         self,
@@ -1581,11 +1762,18 @@ class CalDavService:
         occupied (invisibly - it no longer shows up in listings) until the
         trash is purged. Since the display name is this API's identity and
         the id is internal, the id is not worth failing over: retry with
-        "<slug>-2", "<slug>-3", ... before giving up. Display-name conflicts
-        are still rejected by the callers, before ever getting here.
+        "<slug>-2", "<slug>-3", ... and at last with a random ending, because a
+        name that is deleted and created again and again uses up the numbers
+        for as long as the trash keeps them. Display-name conflicts are still
+        rejected by the callers, before ever getting here.
+
+        Nextcloud limits new calendars per hour. Waiting that out is hopeless,
+        so caldav's backoff is off here and the caller hears about it at once.
         """
-        candidates = [slug] + [f"{slug}-{i}" for i in range(2, 7)]
+        candidates = [slug, *(f"{slug}-{i}" for i in range(2, 5)), f"{slug}-{uuid.uuid4().hex[:8]}"]
         for cal_id in candidates:
+            backoff = self._client.rate_limit_handle
+            self._client.rate_limit_handle = False
             try:
                 return principal.make_calendar(
                     name=display_name,
@@ -1599,6 +1787,8 @@ class CalDavService:
                 raise TaskMcpError("The CalDAV request failed on the Nextcloud server.") from exc
             except Exception as exc:
                 raise _translate(exc) from exc
+            finally:
+                self._client.rate_limit_handle = backoff
         raise conflict_error(
             f"Could not create the {kind} '{display_name}': every generated collection id "
             f"('{candidates[0]}' through '{candidates[-1]}') is already taken on the server "
@@ -1606,102 +1796,105 @@ class CalDavService:
             "Try a different display name."
         )
 
-    def delete_task_list(self, list_name: str) -> None:
-        """Permanently delete a Nextcloud task list and every task inside it.
+    def delete_task_list(self, list_name: str, with_tasks: bool = False) -> dict[str, Any]:
+        """Delete a task list and return its name and how many tasks it had."""
+        return self._delete_collection(list_name, _TASK, with_tasks, "with_tasks")
 
-        This is irreversible from this API's point of view: deleting the
-        underlying CalDAV calendar collection deletes all VTODOs it contains
-        along with it (the server may retain them in a trashbin, but this
-        client has no way to recover them). Callers should confirm with the
-        user before calling this.
+    def _delete_collection(
+        self, name: str, kind: _Kind, with_content: bool, flag: str
+    ) -> dict[str, Any]:
+        """Delete a whole collection, which Nextcloud moves to its trash.
 
-        Resolution goes through the same (cached) `_with_calendar` path as
-        `delete_task`/`update_task`/etc., so a `list_name` that isn't
-        currently cached costs one `principal.calendars()` PROPFIND, and a
-        stale cache entry (list already deleted/recreated server-side) is
-        retried once against a fresh resolution before giving up (A3).
+        One that still holds something is only deleted with `with_content`, and
+        the error counts what is inside. A collection that is a task list and a
+        calendar at once is never deleted while it holds objects of the *other*
+        kind: whoever deletes a task list has not been asked about events.
         """
+        label = self._kind_label(kind.component)
+        other = _EVENT if kind is _TASK else _TASK
 
-        def op(calendar: DAVCalendar) -> None:
+        def op(calendar: DAVCalendar) -> dict[str, Any]:
+            real_name = self._collection_name(calendar)
+            others = 0
+            if other.component in self._supported_components(calendar):
+                others = sum(self._count(calendar, other).values())
+            if others:
+                inside = f"{others} {other.noun if others == 1 else other.rows_key}"
+                raise kind.invalid_error(
+                    f"'{real_name}' is also a {self._kind_label(other.component)} with {inside}, "
+                    "so nothing was deleted. Move or delete those first."
+                )
+            counts = self._count(calendar, kind)
+            total = sum(counts.values())
+            if total and not with_content:
+                inside = " and ".join(f"{n} {word}".strip() for word, n in counts.items() if n)
+                raise kind.invalid_error(
+                    f"The {label} '{real_name}' contains {inside} "
+                    f"{kind.noun if total == 1 else kind.rows_key}, so nothing was deleted. "
+                    f"Ask the user, then set {flag} to delete them too."
+                )
             calendar.delete()
+            return {"name": real_name, kind.rows_key: total}
 
         with self._lock:
             try:
-                self._with_calendar(list_name, op)
+                result = self._with_collection(name, kind.component, op)
             except TaskMcpError:
                 raise
             except caldav_error.NotFoundError as exc:
-                raise TaskListNotFoundError(f"Task list '{list_name}' was not found.") from exc
+                raise self._not_found(name, kind.component) from exc
             except Exception as exc:
                 raise _translate(exc) from exc
-            # The list is gone - drop it from the cache so a later call
-            # with this name resolves fresh instead of reusing a deleted
-            # calendar's (now-invalid) object.
-            self._calendar_cache.pop(("VTODO", list_name), None)
+            # The collection is gone - a later call with this name must resolve
+            # fresh instead of reusing its (now-invalid) object.
+            self._calendar_cache.clear()
             self._invalidate_collection_caches()
+            return result
 
-    def rename_task_list(self, list_name: str, new_display_name: str) -> dict[str, str]:
-        """Rename a Nextcloud task list (change its CalDAV displayname property).
+    @staticmethod
+    def _count(calendar: DAVCalendar, kind: _Kind) -> dict[str, int]:
+        """How many objects a collection holds; tasks counted per state."""
+        if kind is _EVENT:
+            return {"": len(list(calendar.events()))}
+        counts = {"open": 0, "completed": 0, "cancelled": 0}
+        for todo in calendar.todos(include_completed=True):
+            status = mapping.parse_vtodo(_master(todo))["status"]
+            counts[status if status in counts else "open"] += 1
+        return counts
 
-        Only the display name changes - the collection's URL/id is left
-        alone, so any client that referenced the list by URL is unaffected.
+    def rename_task_list(self, list_name: str, new_name: str) -> dict[str, Any]:
+        """Rename a task list, refusing a name another one has (ignoring case)."""
+        if not new_name or not new_name.strip():
+            raise InvalidTaskDataError("new_name is required to rename a task list.")
+        return self._update_collection(list_name, "VTODO", new_name, None)
 
-        Mirrors `create_task_list`'s "don't guess" stance on name conflicts:
-        `principal.calendars()` is fetched fresh (not from the cache) so both
-        resolving `list_name` and checking `new_display_name` for conflicts
-        see the current server state in one round-trip. Renaming a list to
-        the name it already has is a no-op success rather than a
-        self-conflict; renaming it to a name some *other* list already has
-        raises `TaskListAlreadyExistsError` instead of silently producing two
-        identically-named lists (which `_resolve_calendar` would then report
-        as ambiguous).
+    def _update_collection(
+        self, name: str, component: str, new_name: str | None, color: str | None
+    ) -> dict[str, Any]:
+        """Change a collection's display name and/or color (PROPPATCH).
 
-        Returns:
-            {"name": new display name, "url": internal CalDAV URL} for the
-            renamed list, matching one entry of `list_task_lists`'s return
-            value.
+        Its URL stays the same, so clients that reference it by URL are
+        unaffected. The collections are listed freshly, so both the lookup and
+        the conflict check see the current state. Changing only the case of a
+        collection's own name is allowed.
         """
-        if not new_display_name or not new_display_name.strip():
-            raise InvalidTaskDataError("new_display_name is required to rename a task list.")
-
         with self._lock:
-            existing = self._list_collections(fresh=True)
-
-            matches = [
-                c
-                for c in existing
-                if c.get_display_name() == list_name and self._supports_component(c, "VTODO")
-            ]
-            if not matches:
-                raise TaskListNotFoundError(f"Task list '{list_name}' was not found.")
-            if len(matches) > 1:
-                raise TaskMcpError(
-                    f"Multiple task lists are named '{list_name}', which is ambiguous. "
-                    "Rename the task lists in Nextcloud so each has a distinct name, or "
-                    "use a different, unambiguous list name."
+            self._list_collections(fresh=True)
+            calendar = self._resolve_collection(name, component)
+            final_name = self._collection_name(calendar)
+            if new_name is not None:
+                self._refuse_taken_name(
+                    new_name,
+                    component,
+                    TaskListAlreadyExistsError
+                    if component == "VTODO"
+                    else CalendarAlreadyExistsError,
+                    own=calendar,
                 )
-            calendar = matches[0]
-
-            if new_display_name != list_name and any(
-                c.get_display_name() == new_display_name and self._supports_component(c, "VTODO")
-                for c in existing
-            ):
-                raise TaskListAlreadyExistsError(
-                    f"A task list named '{new_display_name}' already exists."
-                )
-
-            try:
-                calendar.set_properties([dav.DisplayName(new_display_name)])
-            except Exception as exc:
-                raise _translate(exc) from exc
-
-            self._calendar_cache.pop(("VTODO", list_name), None)
-            # The cached collection list holds this object with its now-stale
-            # display name, so drop it (component/color metadata is keyed by
-            # href and unaffected, but is cleared together for simplicity).
-            self._invalidate_collection_caches()
-            self._cache_collection("VTODO", new_display_name, calendar, fetched_at=monotonic())
-            return {"name": new_display_name, "url": str(calendar.url)}
+                final_name = new_name
+            # Not cached afterwards: the object remembers its old display name.
+            self._set_collection_props(calendar, name=new_name, color=color)
+            return {"name": final_name} if color is None else {"name": final_name, "color": color}
 
     def list_tasks(
         self,
@@ -1714,10 +1907,8 @@ class CalDavService:
         priority: str | None = None,
         tag: str | None = None,
         search_text: str | None = None,
-        without_reminder: bool = False,
-        without_visibility: bool = False,
-        without_tags: bool = False,
-        uid_regex: str | None = None,
+        missing: list[str] | None = None,
+        completed_after: str | None = None,
     ) -> list[dict[str, Any]]:
         """Return tasks across one, several, or all VTODO task lists, parsed into task dicts.
 
@@ -1727,47 +1918,33 @@ class CalDavService:
         name queries that list once, not twice. `""` is a name like any other,
         i.e. an unknown one.
 
-        `due_before`/`due_after`/`priority`/`tag`/`search_text`/`limit` - and the
-        cleanup filters `without_reminder`/`without_visibility`/`without_tags`/
-        `uid_regex` - filter the
-        parsed results via `mapping.filter_tasks`, which also expands recurring
-        tasks into their occurrences when `due_before` bounds the window (see
-        `mapping._expand_recurring_tasks`). Each task dict gains a "list"
-        key set to its task list display name. That name is what every other task
-        tool takes, with one honest exception: Nextcloud permits two task lists to
-        share a display name, and then "list" cannot tell them apart (nor can any
-        by-name call - `_resolve_collection` reports such a name as ambiguous
-        rather than guessing). Renaming one of them in Nextcloud is the only fix.
+        `completed_after` asks for completed tasks, so it reads them whatever
+        `only_open` says. All other arguments filter the parsed results via
+        `mapping.filter_tasks`, which also expands recurring tasks into their
+        occurrences when `due_before` bounds the window (see
+        `mapping._expand_recurring_tasks`).
 
-        Anything added to this signature goes after `limit`, keyword-only: the
-        parameters up to and including `limit` are a positional prefix callers
-        may rely on.
+        Each task dict names its task list under "list". That name is what
+        every other task tool takes, with one honest exception: Nextcloud
+        permits two task lists to share a display name, and then "list" cannot
+        tell them apart (nor can any by-name call - `_resolve_collection`
+        reports such a name as ambiguous rather than guessing). Renaming one of
+        them in Nextcloud is the only fix.
         """
         if isinstance(list_names, str):
             list_names = [list_names]
+        only_open = only_open and not completed_after
         if list_names is not None and not list_names:
             # Nothing to query, but a caller passing limit=0 or an unknown
             # priority still deserves to hear about it rather than get a
             # plausible-looking empty result.
-            return mapping.filter_tasks(
-                [],
-                due_before=due_before,
-                due_after=due_after,
-                priority=priority,
-                tag=tag,
-                search_text=search_text,
-                limit=limit,
-                without_reminder=without_reminder,
-                without_visibility=without_visibility,
-                without_tags=without_tags,
-                uid_regex=uid_regex,
-            )
-
-        with self._lock:
-            if list_names is None:
-                tasks = self._tasks_from_every_list(only_open)
-            else:
-                tasks = self._tasks_from_named_lists(list_names, only_open)
+            tasks = []
+        else:
+            with self._lock:
+                if list_names is None:
+                    tasks = self._tasks_from_every_list(only_open)
+                else:
+                    tasks = self._tasks_from_named_lists(list_names, only_open)
 
         return mapping.filter_tasks(
             tasks,
@@ -1777,51 +1954,47 @@ class CalDavService:
             tag=tag,
             search_text=search_text,
             limit=limit,
-            without_reminder=without_reminder,
-            without_visibility=without_visibility,
-            without_tags=without_tags,
-            uid_regex=uid_regex,
+            missing=missing,
+            completed_after=completed_after,
         )
 
-    def _parse_todos(
-        self, todos: Iterable[Any], list_name: str, list_url: str
-    ) -> list[dict[str, Any]]:
-        """Parse one list's VTODO objects, stamping each with the list it came from."""
-        parsed = []
-        for todo in todos:
-            task = mapping.parse_vtodo(todo.icalendar_component)
-            task["list"] = list_name
-            task["list_url"] = list_url
-            parsed.append(task)
-        return parsed
+    def _parse_todos(self, calendar: DAVCalendar, only_open: bool) -> list[dict[str, Any]]:
+        """Read one task list's VTODO objects and parse them."""
+        return [
+            self._row(_TASK, calendar, _master(todo), todo.url)
+            for todo in calendar.todos(include_completed=not only_open)
+        ]
 
     def _tasks_from_named_lists(
         self, list_names: list[str], only_open: bool
     ) -> list[dict[str, Any]]:
         """Tasks from the named lists, each queried through the cache-aware path.
 
-        Names are de-duplicated (keeping the caller's order): the same list
-        named twice used to be fetched twice, so every one of its tasks
-        appeared twice in the result. Each name is resolved once, inside
+        Names are de-duplicated (keeping the caller's order), also when two
+        spellings mean the same list: a list read twice would return every one
+        of its tasks twice. Each name is resolved once, inside
         `_with_collection` - which also means a resolution failure is
         translated like any other CalDAV error, and a stale cache entry is
         re-resolved once.
         """
 
-        def op(calendar: DAVCalendar):
-            return calendar.todos(include_completed=not only_open), str(calendar.url)
+        def op(calendar: DAVCalendar) -> tuple[str, list[dict[str, Any]]]:
+            url = _normalize_collection_href(str(calendar.url))
+            return url, [] if url in seen else self._parse_todos(calendar, only_open)
 
+        seen: set[str] = set()
         tasks: list[dict[str, Any]] = []
         for name in dict.fromkeys(list_names):
             try:
-                todos, url = self._with_collection(name, "VTODO", op)
+                url, rows = self._with_collection(name, "VTODO", op)
             except TaskMcpError:
                 raise
             except caldav_error.NotFoundError as exc:
-                raise TaskListNotFoundError(f"Task list '{name}' was not found.") from exc
+                raise self._not_found(name, "VTODO") from exc
             except Exception as exc:
                 raise _translate(exc) from exc
-            tasks.extend(self._parse_todos(todos, name, url))
+            seen.add(url)
+            tasks.extend(rows)
         return tasks
 
     def _tasks_from_every_list(
@@ -1850,9 +2023,9 @@ class CalDavService:
         name: str | None = None
         try:
             try:
-                for name, calendar in self._task_lists():
-                    todos = calendar.todos(include_completed=not only_open)
-                    tasks.extend(self._parse_todos(todos, name, str(calendar.url)))
+                for calendar in self._task_lists():
+                    name = self._collection_name(calendar)
+                    tasks.extend(self._parse_todos(calendar, only_open))
             except caldav_error.NotFoundError as exc:
                 if may_retry:
                     self._invalidate_collection_caches()
@@ -1872,322 +2045,193 @@ class CalDavService:
             raise _translate(exc) from exc
         return tasks
 
-    def create_task(self, list_name: str, fields: mapping.TaskFields) -> str:
-        """Create a new task in the given list and return its UID."""
-        if fields.title is None:
-            raise InvalidTaskDataError("title is required to create a task.")
+    def get_task(self, list_name: str, task_uid: str) -> dict[str, Any]:
+        """Return a single task with its direct subtasks."""
+        _reject_occurrence_uid(task_uid)
+
+        def op(calendar: DAVCalendar) -> dict[str, Any]:
+            obj = calendar.get_todo_by_uid(task_uid)
+            row = self._row(_TASK, calendar, _master(obj), obj.url)
+            row["subtasks"] = [
+                {"uid": uid, "title": node.title, "status": node.status}
+                for uid, node in self._task_nodes(calendar).items()
+                if node.parent == task_uid
+            ]
+            return row
+
+        return self._read_one(_TASK, list_name, task_uid, op)
+
+    def _read_one(self, kind: _Kind, name: str, uid: str, op: Callable[[DAVCalendar], _T]) -> _T:
+        """Run `op` for one object, turning a missing one into its kind's error."""
         with self._lock:
-            new_uid = str(uuid.uuid4())
+            try:
+                return self._with_collection(name, kind.component, op)
+            except TaskMcpError:
+                raise
+            except caldav_error.NotFoundError as exc:
+                raise self._object_not_found(kind, uid) from exc
+            except Exception as exc:
+                raise _translate(exc) from exc
+
+    @staticmethod
+    def _object_not_found(kind: _Kind, uid: str) -> TaskMcpError:
+        return kind.not_found_error(f"{kind.noun.capitalize()} '{uid}' was not found.")
+
+    def create_tasks(self, list_name: str, items: Sequence[mapping.TaskFields]) -> dict[str, Any]:
+        """Create one or more tasks in a list."""
+
+        def build(uid: str, fields: mapping.TaskFields) -> Any:
+            if not fields.title:
+                raise InvalidTaskDataError("title is required to create a task.")
             todo = Todo()
-            todo.add("uid", new_uid)
+            todo.add("uid", uid)
             todo.add("dtstamp", datetime.now(timezone.utc))
             mapping.apply_task_fields(todo, fields)
+            return todo
 
-            vcal = Calendar()
-            vcal.add("prodid", "-//nextcloud-organizer-mcp//EN")
-            vcal.add("version", "2.0")
-            _sync_vtimezones(vcal, todo)
-            vcal.add_component(todo)
-            ical_text = vcal.to_ical().decode("utf-8")
+        return self._create_objects(_TASK, list_name, items, build)
 
-            def op(calendar: DAVCalendar):
-                calendar.save_todo(ical=ical_text)
-
-            try:
-                self._with_calendar(list_name, op)
-            except TaskMcpError:
-                raise
-            except caldav_error.NotFoundError as exc:
-                raise TaskListNotFoundError(f"Task list '{list_name}' was not found.") from exc
-            except Exception as exc:
-                raise _translate(exc) from exc
-            return new_uid
-
-    def update_task(self, list_name: str, task_uid: str, fields: mapping.TaskFields) -> None:
-        """Update only the given (non-None) fields of an existing task."""
-        _reject_occurrence_uid(task_uid)
-        with self._lock:
-
-            def op(calendar: DAVCalendar):
-                _apply_task_patch(calendar.get_todo_by_uid(task_uid), fields)
-
-            try:
-                self._with_calendar(list_name, op)
-            except TaskMcpError:
-                raise
-            except caldav_error.NotFoundError as exc:
-                raise TaskNotFoundError(f"Task '{task_uid}' was not found.") from exc
-            except Exception as exc:
-                raise _translate(exc) from exc
-
-    def get_task(self, list_name: str, task_uid: str) -> dict[str, Any]:
-        """Return a single task, parsed into the server's task dict."""
-        _reject_occurrence_uid(task_uid)
-        with self._lock:
-
-            def op(calendar: DAVCalendar):
-                return calendar.get_todo_by_uid(task_uid)
-
-            try:
-                todo_obj = self._with_calendar(list_name, op)
-            except TaskMcpError:
-                raise
-            except caldav_error.NotFoundError as exc:
-                raise TaskNotFoundError(f"Task '{task_uid}' was not found.") from exc
-            except Exception as exc:
-                raise _translate(exc) from exc
-            return mapping.parse_vtodo(todo_obj.icalendar_component)
-
-    def complete_task(self, list_name: str, task_uid: str) -> None:
-        """Mark a task as completed (STATUS, PERCENT-COMPLETE, COMPLETED timestamp)."""
-        _reject_occurrence_uid(task_uid)
-        with self._lock:
-
-            def op(calendar: DAVCalendar):
-                todo_obj = calendar.get_todo_by_uid(task_uid)
-                mapping.mark_completed(todo_obj.icalendar_component)
-                todo_obj.save()
-
-            try:
-                self._with_calendar(list_name, op)
-            except TaskMcpError:
-                raise
-            except caldav_error.NotFoundError as exc:
-                raise TaskNotFoundError(f"Task '{task_uid}' was not found.") from exc
-            except Exception as exc:
-                raise _translate(exc) from exc
-
-    def delete_task(self, list_name: str, task_uid: str) -> None:
-        """Permanently delete a task."""
-        _reject_occurrence_uid(task_uid)
-        with self._lock:
-
-            def op(calendar: DAVCalendar):
-                todo_obj = calendar.get_todo_by_uid(task_uid)
-                todo_obj.delete()
-
-            try:
-                self._with_calendar(list_name, op)
-            except TaskMcpError:
-                raise
-            except caldav_error.NotFoundError as exc:
-                raise TaskNotFoundError(f"Task '{task_uid}' was not found.") from exc
-            except Exception as exc:
-                raise _translate(exc) from exc
-
-    def move_task(
+    def _create_objects(
         self,
-        list_name: str,
-        task_uid: str,
-        target_list: str,
-        parent_task: str | None = None,
-        clear: tuple[str, ...] | list[str] = (),
+        kind: _Kind,
+        collection_name: str,
+        items: Sequence[Any],
+        build: Callable[[str, Any], Any],
     ) -> dict[str, Any]:
-        """Move a task from one task list to another, optionally re-parenting it.
+        """Create one object per item, reporting an item that is not valid by its title.
 
-        Prefers a CalDAV MOVE request (preserving server-side URL identity and
-        ETags). Falls back to copy-then-delete if the server rejects MOVE with
-        403/405/409/501, and retries it instead if the server gives no answer
-        at all (502/503/504).
-
-        Args:
-            list_name: Display name of the source task list.
-            task_uid: UID of the task to move.
-            target_list: Display name of the target task list.
-            parent_task: Optional new parent task UID, applied in the
-                *target* list once the move succeeded. As in `update_task`, this
-                replaces the task's RELATED-TO rather than adding to it.
-            clear: Optional `("parent_task",)` to detach the task from
-                its parent instead - the usual counterpart of a move, since a
-                parent left behind in the source list would otherwise keep the
-                moved task nested under a task in another list. Any other field
-                name raises `InvalidTaskDataError`; use `update_task` for those.
-
-        Returns:
-            {"uid": task_uid, "from": source, "to": target,
-            "method": "MOVE" | "copied" | "already_there"}, plus
-            "hierarchy": "set" | "cleared" when the parent was changed, plus
-            "orphaned_subtask_links" (see `_orphaned_subtask_links`).
+        Every UID is chosen before the first attempt, so a retry after a lost
+        answer writes the same object again instead of a second one.
         """
-        clear_parent = _validate_move_clear(
-            clear,
-            _MOVE_TASK_CLEARABLE,
-            parent_task,
-            InvalidTaskDataError,
-        )
-        # Checked before the move so a bad UID can't leave the task moved but
-        # un-reparented; `update_task` would reject it at the same point.
-        _reject_occurrence_uid(task_uid)
+        check_batch_size(items, param=kind.rows_key, noun=kind.noun, error=kind.invalid_error)
+        entries = [(item.title or "", (str(uuid.uuid4()), item)) for item in items]
 
+        def operation(calendar: DAVCalendar, entry: tuple[str, Any]) -> dict[str, Any]:
+            component = build(*entry)
+            save = calendar.save_todo if kind is _TASK else calendar.save_event
+            saved = save(ical=_as_ical(component))
+            return self._row(kind, calendar, component, saved.url)
+
+        return self._run_batch(kind, collection_name, entries, operation, id_key="title")
+
+    def complete_tasks(self, list_name: str, task_uids: list[str]) -> dict[str, Any]:
+        """Complete tasks and their open subtasks, the way the Nextcloud Tasks app does.
+
+        See `mapping.complete_todo` for what happens to a repeating task. Its
+        finished date is stored first: that write can be repeated without harm,
+        while moving the task on twice would skip a date.
+        """
+        uids = self._checked_uids(_TASK, task_uids)
         with self._lock:
-            result: dict[str, Any] = dict(
-                self._move_object(list_name, task_uid, target_list, "VTODO")
-            )
-            if parent_task is not None or clear_parent:
-                fields = mapping.TaskFields(
-                    parent_task=parent_task,
-                    clear=(_MOVE_TASK_CLEARABLE,) if clear_parent else (),
-                )
-                self._apply_move_hierarchy(
-                    lambda: self.update_task(target_list, task_uid, fields),
-                    uid=task_uid,
-                    target_display=result["to"],
-                    kind_article="Task",
-                    field_name=_MOVE_TASK_CLEARABLE,
-                    retry_tool="update_task",
-                )
-                result["hierarchy"] = "cleared" if clear_parent else "set"
+            nodes = self._read_task_nodes(list_name)
+            order = [
+                uid
+                for uid in self._with_descendants(nodes, uids)
+                if uid in uids or nodes[uid].status not in ("completed", "cancelled")
+            ]
+            started_at: dict[str, str | None] = {}
 
-            # Deliberately last: a caller that re-parented in this same call
-            # has already repaired the link the move would otherwise have
-            # orphaned, and the scan re-reads both lists, so it reports the
-            # state the call actually leaves behind rather than the one the
-            # bare move would have.
-            result["orphaned_subtask_links"] = self._orphaned_subtask_links(
-                list_name, target_list, task_uid
-            )
-            return result
+            def operation(calendar: DAVCalendar, uid: str) -> dict[str, Any]:
+                _reject_occurrence_uid(uid)
+                obj = calendar.get_todo_by_uid(uid)
+                master = _master(obj)
+                marker = mapping.occurrence_marker(master)
+                if started_at.setdefault(uid, marker) == marker:
+                    finished = mapping.complete_todo(master)
+                    if finished is not None:
+                        self._store_finished_date(calendar, finished)
+                    _sync_vtimezones(obj.icalendar_instance, master)
+                    obj.save()
+                return self._row(_TASK, calendar, master, obj.url)
 
-    def _apply_move_hierarchy(
-        self,
-        write: Callable[[], None],
-        *,
-        uid: str,
-        target_display: str,
-        kind_article: str,
-        field_name: str,
-        retry_tool: str,
-    ) -> None:
-        """Run a move's follow-up hierarchy write, reporting a partial failure honestly.
+            return self._run_uid_batch(_TASK, list_name, order, operation)
 
-        The hierarchy change is deliberately applied *after* the move, in the
-        target collection: the move is the primary operation, so a failure here
-        leaves a consistent object in the right collection with a stale parent
-        link - rather than the reverse order's failure mode, where a rejected
-        move would strand the object in the source collection pointing at a
-        parent that lives in the target one. The caller is told both halves so
-        it can retry just the part that did not happen.
+    def _store_finished_date(self, calendar: DAVCalendar, finished: Any) -> None:
+        """Save the finished date of a repeating task as a task of its own.
+
+        Not `save_todo`, which also writes a link back into the parent task:
+        that would grow with every completion.
         """
-        try:
-            write()
-        except TaskMcpError as exc:
-            raise TaskMcpError(
-                f"{kind_article} '{uid}' was moved to '{target_display}', but changing its "
-                f"{field_name} there failed: {exc} The move itself stands - retry only the "
-                f"hierarchy change with {retry_tool} on '{target_display}'."
-            ) from exc
+        DAVTodo(self._client, data=_as_ical(finished), parent=calendar).save()
 
-    def _subtask_links(self, calendar: DAVCalendar) -> dict[str, _TaskLink]:
-        """{UID: (parent UID or None, title)} for every task in a collection.
+    def _task_nodes(self, calendar: DAVCalendar) -> dict[str, _TaskNode]:
+        """{UID: place in the hierarchy} for every task in a list.
 
-        Only the three properties the hierarchy is made of are read - not a
-        full `parse_vtodo` - because this runs over two entire task lists to
-        answer one warning, and because a VTODO another client wrote oddly
-        must not turn that warning into a failed move. Completed tasks are
-        included: a done subtask is still nested under its parent. A task
-        whose UID cannot be read is skipped - nothing can point at it either.
+        Completed tasks are included: a done subtask is still nested under its
+        parent. A task another client wrote so oddly that it cannot be read is
+        skipped, because it must not block changes to all the others.
         """
-        links: dict[str, _TaskLink] = {}
+        nodes: dict[str, _TaskNode] = {}
         for todo in calendar.todos(include_completed=True):
             try:
-                component = todo.icalendar_component
+                component = _master(todo)
                 uid = component.get("uid")
                 if uid is None:
                     continue
-                links[str(uid)] = _TaskLink(
+                nodes[str(uid)] = _TaskNode(
                     parent=mapping.extract_parent_uid(component),
                     title=str(component.get("summary", "")),
+                    status=mapping.parse_vtodo(component)["status"],
                 )
-            except Exception:  # noqa: BLE001 - one odd task must not break the scan
-                continue
-        return links
+            except Exception:  # noqa: BLE001 - see above
+                logger.debug("Skipping an unreadable task", exc_info=True)
+        return nodes
 
-    def _orphaned_subtask_links(
-        self, source_name: str, target_name: str, task_uid: str
-    ) -> list[dict[str, str]] | None:
-        """Subtask links left pointing at a UID that is no longer in the same list.
-
-        Nextcloud Tasks resolves `RELATED-TO;RELTYPE=PARENT` within one task
-        list, so moving one half of a parent/child pair across lists breaks the
-        hierarchy without breaking anything the move itself can see: the moved
-        task keeps a RELATED-TO its new list has no parent for, and any subtask
-        left behind keeps one pointing at the parent that just left. Neither is
-        an error anywhere, and neither list shows the task as nested any more -
-        so the move reports them instead of leaving them to be discovered.
-
-        `move_task`'s own `parent_task`/`clear` runs before this
-        scan, so what is reported is the state the *call* leaves behind, not
-        the one the bare move would have: a caller that re-parented is not
-        warned about the link it just repaired, and one that re-pointed a task
-        at a parent in some third list is warned about the link it just
-        created. The subtasks left behind are the half no argument to a move
-        can reach - each is a separate object in the source list - so those are
-        reported either way.
-
-        Returns one entry per dangling link, from the perspective of the task
-        that carries it (RELATED-TO always sits on the *child*):
-        `{"uid", "title", "list", "fehlende_parent_uid"}`. An empty
-        list means the call left the hierarchy intact.
-
-        Returns `None` - not `[]` - when the check itself could not be run.
-        The move has already succeeded by then, so its failure must not fail
-        the call; but "could not tell" must not read as "all clear" either.
-        """
+    def _read_task_nodes(self, list_name: str) -> dict[str, _TaskNode]:
+        """`_task_nodes` of a named list, with errors translated."""
         try:
-            with self._lock:
-                source_col = self._resolve_collection(source_name, "VTODO")
-                target_col = self._resolve_collection(target_name, "VTODO")
-                # A same-list call moves nothing, so it leaves no subtask
-                # behind - but it can still have re-pointed the task itself at
-                # a parent in another list, which is why it is not simply
-                # answered with an empty list. One read serves both sides.
-                same_list = _normalize_collection_href(str(source_col.url)) == (
-                    _normalize_collection_href(str(target_col.url))
-                )
-                source_display = source_col.get_display_name() or source_name
-                target_display = target_col.get_display_name() or target_name
-                source_links = self._subtask_links(source_col)
-                target_links = source_links if same_list else self._subtask_links(target_col)
-        except Exception:  # noqa: BLE001 - a warning is never worth failing a done move
-            logger.warning(
-                "Could not check task '%s' for orphaned subtask links after moving it "
-                "from '%s' to '%s'.",
-                task_uid,
-                source_name,
-                target_name,
-                exc_info=True,
+            return _retry_transient(
+                lambda: self._with_collection(list_name, "VTODO", self._task_nodes)
             )
-            return None
+        except TaskMcpError:
+            raise
+        except caldav_error.NotFoundError as exc:
+            raise self._not_found(list_name, "VTODO") from exc
+        except Exception as exc:
+            raise _translate(exc) from exc
 
-        orphans: list[dict[str, str]] = []
+    @staticmethod
+    def _with_descendants(nodes: dict[str, _TaskNode], uids: list[str]) -> list[str]:
+        """`uids` plus everything nested below them, every task after its parent."""
+        children: dict[str, list[str]] = {}
+        for uid, node in nodes.items():
+            if node.parent is not None:
+                children.setdefault(node.parent, []).append(uid)
 
-        # The moved task itself, now separated from a parent left behind.
-        moved = target_links.get(task_uid)
-        if moved is not None and moved.parent is not None and moved.parent not in target_links:
-            orphans.append(
-                {
-                    "uid": task_uid,
-                    "title": moved.title,
-                    "list": target_display,
-                    "fehlende_parent_uid": moved.parent,
-                }
+        def ancestors(uid: str) -> Iterator[str]:
+            seen = {uid}
+            while (node := nodes.get(uid)) and node.parent and node.parent not in seen:
+                uid = node.parent
+                seen.add(uid)
+                yield uid
+
+        named = set(uids)
+        roots = [uid for uid in uids if not named.intersection(ancestors(uid))]
+        order: dict[str, None] = {}
+        # The named UIDs go last on the stack too, so that a hierarchy with a
+        # loop in it (no roots at all) still yields every one of them.
+        for start in [*roots, *uids]:
+            stack = [start]
+            while stack:
+                uid = stack.pop()
+                if uid not in order:
+                    order[uid] = None
+                    stack.extend(reversed(children.get(uid, [])))
+        return list(order)
+
+    def _family(
+        self, nodes: dict[str, _TaskNode], uids: list[str], with_subtasks: bool, done: str
+    ) -> list[str]:
+        """The tasks a move or delete concerns, refusing to split a parent from its subtasks."""
+        order = self._with_descendants(nodes, uids)
+        unnamed = [uid for uid in order if uid not in uids]
+        if unnamed and not with_subtasks:
+            names = _named(f"'{nodes[uid].title}' ({uid})" for uid in unnamed)
+            raise InvalidTaskDataError(
+                f"Nothing was {done}: there are subtasks that are not in task_uids: {names}. "
+                "Set with_subtasks to include them."
             )
-
-        # Its subtasks, left behind in the source list still pointing at it.
-        # Only when the task really left that list: on a same-list call they
-        # are still sitting next to their parent, perfectly nested.
-        if not same_list:
-            for uid, link in source_links.items():
-                if link.parent == task_uid:
-                    orphans.append(
-                        {
-                            "uid": uid,
-                            "title": link.title,
-                            "list": source_display,
-                            "fehlende_parent_uid": task_uid,
-                        }
-                    )
-        return orphans
+        return order
 
     @staticmethod
     def _validate_task_patch(fields: mapping.TaskFields) -> None:
@@ -2204,13 +2248,14 @@ class CalDavService:
         both validate against having one, and its value kind follows the patch's
         own `due_date` so an all-day due date isn't judged against a timed
         probe. Whether the patch fits a *given* task stays per-task and is
-        reported per UID.
+        reported per UID; exception dates only make sense against a series, so
+        here just their spelling is checked.
         """
-        patch_fields = [f.name for f in dataclasses.fields(fields) if f.name != "clear"]
-        if not fields.clear and all(getattr(fields, name) is None for name in patch_fields):
-            raise InvalidTaskDataError(
-                "No fields to update given - set at least one field, or name one in clear_fields."
-            )
+        _reject_empty_patch(fields, InvalidTaskDataError)
+        if fields.status == "completed":
+            raise InvalidTaskDataError("Use complete_tasks to complete tasks.")
+        for spec in _exception_date_specs(fields):
+            mapping.parse_datetime_input(spec)
 
         probe = Todo()
         if fields.start_date is None:
@@ -2220,81 +2265,200 @@ class CalDavService:
                 fields.due_date is not None and _ALL_DAY_RE.match(fields.due_date) is not None
             )
             probe.add("dtstart", date(1970, 1, 1) if all_day_due else _PROBE_START)
-        mapping.apply_task_fields(probe, fields)
+        mapping.apply_task_fields(probe, _without_exception_dates(fields))
 
     def update_tasks(
         self, list_name: str, task_uids: list[str], fields: mapping.TaskFields
     ) -> dict[str, Any]:
-        """Apply one field patch to several tasks of a list.
+        """Apply one field patch to one or more tasks of a list.
 
         The patch is validated before the first write (`_validate_task_patch`),
         so a rejected patch leaves every task untouched instead of stopping
-        halfway through the batch. Per-task outcomes follow `_batch_over_uids`.
+        halfway through the batch.
         """
+        uids = self._checked_uids(_TASK, task_uids)
         self._validate_task_patch(fields)
+        tried: set[str] = set()
 
-        def operation(calendar: DAVCalendar, uid: str) -> None:
+        def operation(calendar: DAVCalendar, uid: str) -> dict[str, Any]:
             # Per UID rather than up front: one occurrence UID in the list is
             # a caller mistake about that entry, not a reason to refuse the
             # other 40 tasks.
             _reject_occurrence_uid(uid)
-            _apply_task_patch(calendar.get_todo_by_uid(uid), fields)
+            if fields.parent_task == uid:
+                raise InvalidTaskDataError(f"Task '{uid}' cannot be its own subtask.")
+            repeated = uid in tried
+            tried.add(uid)
+            return self._patch_task(calendar, uid, fields, repeated=repeated)
 
-        return self._batch_over_uids(_TASK_BATCH, list_name, task_uids, operation)
+        return self._run_uid_batch(_TASK, list_name, uids, operation)
 
-    def delete_tasks(self, list_name: str, task_uids: list[str]) -> dict[str, Any]:
-        """Permanently delete several tasks of a list.
+    def _patch_task(
+        self,
+        calendar: DAVCalendar,
+        uid: str,
+        fields: mapping.TaskFields,
+        *,
+        repeated: bool = False,
+    ) -> dict[str, Any]:
+        """Read a task, change `fields` on it and save it.
 
-        Irreversible from this API's point of view, like `delete_task`, and a
-        batch multiplies the damage a wrong UID list does - callers should
-        confirm with the user first. Per-task outcomes follow `_batch_over_uids`.
+        Safe to repeat. `repeated` says that an earlier attempt may already
+        have been carried out, although its answer got lost.
         """
+        obj = calendar.get_todo_by_uid(uid)
+        master = _master(obj)
+        before = mapping.series_anchor(master)
+        mapping.apply_task_fields(master, fields, repeated=repeated)
+        mapping.move_overrides(obj.icalendar_instance.subcomponents, master, before)
+        _sync_vtimezones(obj.icalendar_instance, master)
+        obj.save()
+        return self._row(_TASK, calendar, master, obj.url)
 
-        def operation(calendar: DAVCalendar, uid: str) -> None:
-            _reject_occurrence_uid(uid)
-            calendar.get_todo_by_uid(uid).delete()
+    def delete_tasks(
+        self, list_name: str, task_uids: list[str], with_subtasks: bool = False
+    ) -> dict[str, Any]:
+        """Delete tasks, which Nextcloud moves to its trash.
 
-        return self._batch_over_uids(_TASK_BATCH, list_name, task_uids, operation)
-
-    def move_tasks(self, list_name: str, task_uids: list[str], target_list: str) -> dict[str, Any]:
-        """Move several tasks from one list to another, reporting each outcome.
-
-        Both lists are resolved once for the whole batch rather than twice per
-        task, and each move follows `move_task` exactly - CalDAV MOVE first,
-        copy-then-delete where the server refuses it, a retry where the server
-        gives no answer.
-
-        A move that fails after its retries is recorded against its UID and the
-        batch carries on, because a partly-migrated list is the situation this
-        exists to get out of, not one to create. Re-running the call with the
-        same UIDs is safe: a task already sitting in the target is reported as
-        "already_there" instead of being moved again or reported as missing.
+        Subtasks go before their parent, and a parent whose subtask could not
+        be deleted is kept: a failure must not leave a subtask behind alone.
         """
+        uids = self._checked_uids(_TASK, task_uids)
         with self._lock:
-            target_col = self._resolve_target_collection(target_list, "VTODO")
-            target_display = target_col.get_display_name() or target_list
+            nodes = self._read_task_nodes(list_name)
+            order = self._family(nodes, uids, with_subtasks, "deleted")
+            failed: list[tuple[str, TaskMcpError]] = []
+
+            def keep_with_subtask(uid: str) -> None:
+                for other, _ in failed:
+                    if other in nodes and nodes[other].parent == uid:
+                        raise InvalidTaskDataError(
+                            f"Task '{uid}' was kept because its subtask '{other}' could not be "
+                            "deleted."
+                        )
+
+            result = self._delete_objects(
+                _TASK, list_name, order[::-1], failed=failed, check=keep_with_subtask
+            )
+            for rows in result.values():
+                rows.sort(key=lambda row: order.index(row["uid"]))
+            return result
+
+    def _delete_objects(
+        self,
+        kind: _Kind,
+        collection_name: str,
+        uids: list[str],
+        *,
+        failed: list[tuple[str, TaskMcpError]] | None = None,
+        check: Callable[[str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Delete objects one by one and return what they were."""
+        read: dict[str, dict[str, Any]] = {}
+
+        def operation(calendar: DAVCalendar, uid: str) -> dict[str, Any]:
+            if kind is _TASK:
+                _reject_occurrence_uid(uid)
+            if check is not None:
+                check(uid)
+            try:
+                obj = self._fetch_object(calendar, uid, kind.component)
+            except caldav_error.NotFoundError:
+                # Read before, gone now: an earlier attempt deleted it and only
+                # its answer got lost.
+                if uid in read:
+                    return read[uid]
+                raise
+            read[uid] = self._row(kind, calendar, _master(obj), None)
+            self._delete_object(obj)
+            return read[uid]
+
+        return self._run_uid_batch(kind, collection_name, uids, operation, failed=failed)
+
+    def move_tasks(
+        self,
+        list_name: str,
+        task_uids: list[str],
+        target_list: str,
+        parent_task: str | None = None,
+        with_subtasks: bool = False,
+    ) -> dict[str, Any]:
+        """Move tasks to another list, keeping, setting or dropping their parent.
+
+        Nextcloud Tasks looks for a parent within the same list only. So a
+        parent that moves along (or is already in the target) stays the parent,
+        and one left behind is dropped. `parent_task` puts the tasks under a
+        task of the target list instead; one that keeps its own parent stays
+        below that one. A subtask whose parent could not be moved is left where
+        it is, so a failure does not tear the two apart.
+
+        Repeating the call is safe: a task already sitting in the target is
+        returned as moved instead of being reported as missing.
+        """
+        uids = self._checked_uids(_TASK, task_uids)
+        with self._lock:
+            target = self._resolve_target_collection(target_list, "VTODO")
+            nodes = self._read_task_nodes(list_name)
+            order = self._family(nodes, uids, with_subtasks, "moved")
+            if parent_task and parent_task in order:
+                raise InvalidTaskDataError(
+                    "parent_task must be a task that is already in the target list, not one of "
+                    "the tasks being moved. Nothing was moved."
+                )
+            if parent_task and not self._holds_task(target, parent_task):
+                raise TaskNotFoundError(
+                    f"parent_task '{parent_task}' was not found in "
+                    f"'{self._collection_name(target)}'. Nothing was moved."
+                )
+
+            failed: list[tuple[str, TaskMcpError]] = []
 
             def operation(calendar: DAVCalendar, uid: str) -> dict[str, Any]:
                 _reject_occurrence_uid(uid)
-                # `_move_one` already raises `ObjectMoveError` for every
-                # halfway point that concerns one task (a UID the target
-                # already holds, a copy the server would not accept, a source
-                # it would not delete), which `_batch_over_uids` records per
-                # UID. Whatever else reaches here is call-scoped - rate
-                # limiting, a forbidden request, a gateway that kept not
-                # answering - and must be left to abort the batch. Re-badging
-                # it as an `ObjectMoveError` would instead have the batch put
-                # the same broken request to the server another 199 times.
-                return self._move_one(
-                    calendar,
-                    target_col,
-                    uid,
-                    "VTODO",
-                    calendar.get_display_name() or list_name,
-                    target_display,
-                )
+                own_parent = nodes[uid].parent if uid in nodes else None
+                if any(other == own_parent for other, _ in failed):
+                    raise ObjectMoveError(
+                        f"Task '{uid}' was not moved because its parent '{own_parent}' could "
+                        "not be moved."
+                    )
+                component, url = self._move_one(calendar, target, uid, _TASK)
+                parent = mapping.extract_parent_uid(component)
+                # Parents move first, so one that belongs to this call and
+                # arrived is found here as well. With `parent_task`, only such
+                # a parent goes before it.
+                if parent is None:
+                    stays = parent_task is None
+                elif parent == parent_task:
+                    stays = True
+                else:
+                    may_stay = parent_task is None or parent in order
+                    stays = may_stay and self._holds_task(target, parent)
+                if stays:
+                    return self._row(_TASK, target, component, url)
+                if parent_task:
+                    fields = mapping.TaskFields(parent_task=parent_task)
+                else:
+                    fields = mapping.TaskFields(clear=("parent_task",))
+                try:
+                    return self._patch_task(target, uid, fields)
+                except Exception as exc:
+                    if _is_transient(exc):
+                        raise
+                    raise ObjectMoveError(
+                        f"Task '{uid}' was moved to '{self._collection_name(target)}', but its "
+                        f"parent could not be changed: {_translated(exc)} Call move_tasks again "
+                        "to retry."
+                    ) from exc
 
-            return self._batch_over_uids(_TASK_BATCH, list_name, task_uids, operation)
+            return self._run_uid_batch(_TASK, list_name, order, operation, failed=failed)
+
+    @staticmethod
+    def _holds_task(calendar: DAVCalendar, uid: str) -> bool:
+        try:
+            calendar.get_todo_by_uid(uid)
+        except caldav_error.NotFoundError:
+            return False
+        return True
 
     # ------------------------------------------------------------------
     # Event calendars (VEVENT)
@@ -2318,8 +2482,8 @@ class CalDavService:
             return parsed
         return mapping.local_midnight(parsed + timedelta(days=1) if exclusive_end else parsed)
 
-    def _task_lists(self) -> list[tuple[str, DAVCalendar]]:
-        """Return (display name, calendar) pairs for every VTODO task list on the account.
+    def _task_lists(self) -> list[DAVCalendar]:
+        """Every VTODO task list on the account.
 
         Read from the cached collection listing (`_list_collections`), not
         re-listed per call. Named lists deliberately don't come through here:
@@ -2327,230 +2491,85 @@ class CalDavService:
         name raises `TaskListNotFoundError` instead of being skipped and a
         typo can't silently produce an empty result.
         """
-        calendars = self._list_collections()
-        result: list[tuple[str, DAVCalendar]] = []
-        for calendar in calendars:
-            if not self._supports_component(calendar, "VTODO"):
-                continue
-            name = calendar.get_display_name() or str(calendar.url)
-            result.append((name, calendar))
-        return result
+        return [
+            calendar
+            for calendar in self._list_collections()
+            if self._supports_component(calendar, "VTODO")
+        ]
 
     def _event_calendars(self, calendar_names: list[str] | None) -> list[tuple[str, DAVCalendar]]:
-        """Return (display name, calendar) pairs for the VEVENT calendars to query.
+        """Return (name, calendar) pairs for the VEVENT calendars to query.
 
         With explicit `calendar_names`, each is resolved individually (going
         through the cache); unknown names raise `CalendarNotFoundError`
         instead of being skipped, so a typo can't silently produce an empty
-        result. With `None`, every VEVENT-supporting calendar on the account
-        is returned, freshly listed.
+        result. A calendar named twice, also in two spellings, is returned
+        once. With `None`, every VEVENT-supporting calendar on the account is
+        returned.
         """
-        if calendar_names is not None:
-            return [(name, self._get_collection(name, "VEVENT")) for name in calendar_names]
-
-        calendars = self._list_collections()
-        result: list[tuple[str, DAVCalendar]] = []
-        for calendar in calendars:
-            if not self._supports_component(calendar, "VEVENT"):
-                continue
-            name = calendar.get_display_name() or str(calendar.url)
-            result.append((name, calendar))
-        return result
+        if calendar_names is None:
+            return [
+                (self._collection_name(calendar), calendar)
+                for calendar in self._list_collections()
+                if self._supports_component(calendar, "VEVENT")
+            ]
+        result: dict[str, tuple[str, DAVCalendar]] = {}
+        for name in calendar_names:
+            calendar = self._get_collection(name, "VEVENT")
+            result.setdefault(_normalize_collection_href(str(calendar.url)), (name, calendar))
+        return list(result.values())
 
     def list_calendars(self) -> list[dict[str, Any]]:
-        """Return all VEVENT-supporting calendars as {"name", "url", "color", "components"}.
+        """Return all VEVENT-supporting calendars as {"name", "color", "read_only"}.
 
         Task-only lists (VTODO) are excluded - `list_task_lists` is their
-        counterpart. `components` reports the full advertised component set
-        so a mixed VEVENT+VTODO collection is recognizable as both.
+        counterpart.
         """
         with self._lock:
-            calendars = self._list_collections()
+            return [
+                {
+                    "name": self._collection_name(calendar),
+                    "color": self._color(calendar),
+                    "read_only": self._read_only(calendar),
+                }
+                for calendar in self._list_collections()
+                if self._supports_component(calendar, "VEVENT")
+            ]
 
-            result: list[dict[str, Any]] = []
-            for calendar in calendars:
-                components = self._supported_components(calendar)
-                if components and "VEVENT" not in components:
-                    continue
-                name = calendar.get_display_name() or str(calendar.url)
-                # Component set and color both come from the batched metadata
-                # (one PROPFIND for the whole home-set). Only a calendar
-                # missing from that batch falls back to a per-calendar
-                # color PROPFIND; the color is cosmetic, so a failure there
-                # just yields no color rather than erroring out.
-                color: str | None
-                meta = self._collection_meta_for(calendar)
-                if meta is not None:
-                    color = meta["color"]
-                else:
-                    try:
-                        props = calendar.get_properties([ical_elements.CalendarColor()])
-                        raw = props.get(ical_elements.CalendarColor.tag)
-                        color = str(raw) if raw else None
-                    except Exception:
-                        color = None
-                result.append(
-                    {
-                        "name": name,
-                        "url": str(calendar.url),
-                        "color": color,
-                        "components": sorted(components),
-                    }
-                )
-                if sum(1 for entry in result if entry["name"] == name) == 1:
-                    self._cache_collection(
-                        "VEVENT", name, calendar, fetched_at=self._collections_fetched_at
-                    )
-            # Drop cache entries that turned out to be ambiguous after all.
-            counts: dict[str, int] = {}
-            for entry in result:
-                counts[str(entry["name"])] = counts.get(str(entry["name"]), 0) + 1
-            for dup_name, count in counts.items():
-                if count > 1:
-                    self._calendar_cache.pop(("VEVENT", dup_name), None)
-            return result
+    def _color(self, calendar: DAVCalendar) -> str | None:
+        """A calendar's color from the batched metadata, or by its own request.
 
-    def create_calendar(self, display_name: str, color: str | None = None) -> dict[str, Any]:
-        """Create a new VEVENT calendar, optionally with a "#RRGGBB" color.
-
-        Mirrors `create_task_list`'s conflict handling: a display-name clash
-        with an existing event calendar, or a collection-id clash on the
-        server (405/409 from MKCALENDAR), both fail loudly instead of
-        silently reusing an existing calendar.
+        The color is cosmetic, so a failure there yields none rather than an
+        error.
         """
-        if not display_name or not display_name.strip():
-            raise InvalidEventDataError("display_name is required to create a calendar.")
-        if color is not None and not _COLOR_RE.match(color):
-            raise InvalidEventDataError(
-                f"color must look like '#RRGGBB' (or '#RRGGBBAA'), got '{color}'."
-            )
+        meta = self._collection_meta_for(calendar)
+        if meta is not None:
+            return meta["color"]
+        try:
+            props = calendar.get_properties([ical_elements.CalendarColor()])
+            raw = props.get(ical_elements.CalendarColor.tag)
+        except Exception:
+            return None
+        return str(raw) if raw else None
 
-        slug = _slugify(display_name)
+    def create_calendar(self, name: str, color: str | None = None) -> dict[str, Any]:
+        """Create an event calendar, refusing a name that is taken (ignoring case)."""
+        return self._create_collection(name, color, "VEVENT")
 
-        with self._lock:
-            existing = self._list_collections(fresh=True)
-            principal = self._get_principal()
-
-            if any(
-                calendar.get_display_name() == display_name
-                and self._supports_component(calendar, "VEVENT")
-                for calendar in existing
-            ):
-                raise CalendarAlreadyExistsError(
-                    f"A calendar named '{display_name}' already exists."
-                )
-
-            calendar = self._make_collection(
-                principal,
-                display_name,
-                slug,
-                component="VEVENT",
-                conflict_error=CalendarAlreadyExistsError,
-                kind="calendar",
-            )
-
-            if color is not None:
-                try:
-                    calendar.set_properties([ical_elements.CalendarColor(color)])
-                except Exception as exc:
-                    raise _translate(exc) from exc
-
-            self._invalidate_collection_caches()
-            self._cache_collection("VEVENT", display_name, calendar, fetched_at=monotonic())
-            return {"name": display_name, "url": str(calendar.url), "color": color}
-
-    def delete_calendar(self, calendar_name: str) -> None:
-        """Permanently delete an event calendar and every event inside it.
-
-        Irreversible from this API's point of view (the server may keep a
-        trashbin, but this client can't restore from it) - callers should
-        confirm with the user first.
-        """
-
-        def op(calendar: DAVCalendar) -> None:
-            calendar.delete()
-
-        with self._lock:
-            try:
-                self._with_collection(calendar_name, "VEVENT", op)
-            except TaskMcpError:
-                raise
-            except caldav_error.NotFoundError as exc:
-                raise CalendarNotFoundError(f"Calendar '{calendar_name}' was not found.") from exc
-            except Exception as exc:
-                raise _translate(exc) from exc
-            self._calendar_cache.pop(("VEVENT", calendar_name), None)
-            self._invalidate_collection_caches()
+    def delete_calendar(self, calendar_name: str, with_events: bool = False) -> dict[str, Any]:
+        """Delete an event calendar and return its name and how many events it had."""
+        return self._delete_collection(calendar_name, _EVENT, with_events, "with_events")
 
     def update_calendar(
-        self,
-        calendar_name: str,
-        new_display_name: str | None = None,
-        color: str | None = None,
+        self, calendar_name: str, new_name: str | None = None, color: str | None = None
     ) -> dict[str, Any]:
-        """Rename an event calendar and/or set its color (PROPPATCH).
-
-        Only the display name/color change - the collection's URL/id stays
-        stable, so clients that reference the calendar by URL are unaffected.
-        Renaming to a name another event calendar already has raises
-        `CalendarAlreadyExistsError`, mirroring `rename_task_list`.
-        """
-        if new_display_name is not None and not new_display_name.strip():
-            raise InvalidEventDataError("new_display_name must not be empty.")
-        if new_display_name is None and color is None:
-            raise InvalidEventDataError("Nothing to update: give new_display_name and/or color.")
-        if color is not None and not _COLOR_RE.match(color):
-            raise InvalidEventDataError(
-                f"color must look like '#RRGGBB' (or '#RRGGBBAA'), got '{color}'."
-            )
-
-        with self._lock:
-            existing = self._list_collections(fresh=True)
-
-            matches = [
-                c
-                for c in existing
-                if c.get_display_name() == calendar_name and self._supports_component(c, "VEVENT")
-            ]
-            if not matches:
-                raise CalendarNotFoundError(f"Calendar '{calendar_name}' was not found.")
-            if len(matches) > 1:
-                raise TaskMcpError(
-                    f"Multiple calendars are named '{calendar_name}', which is ambiguous. "
-                    "Rename the calendars in Nextcloud so each has a distinct name, or "
-                    "use a different, unambiguous name."
-                )
-            calendar = matches[0]
-
-            if (
-                new_display_name is not None
-                and new_display_name != calendar_name
-                and any(
-                    c.get_display_name() == new_display_name
-                    and self._supports_component(c, "VEVENT")
-                    for c in existing
-                )
-            ):
-                raise CalendarAlreadyExistsError(
-                    f"A calendar named '{new_display_name}' already exists."
-                )
-
-            props: list[Any] = []
-            if new_display_name is not None:
-                props.append(dav.DisplayName(new_display_name))
-            if color is not None:
-                props.append(ical_elements.CalendarColor(color))
-            try:
-                calendar.set_properties(props)
-            except Exception as exc:
-                raise _translate(exc) from exc
-
-            final_name = new_display_name if new_display_name is not None else calendar_name
-            self._calendar_cache.pop(("VEVENT", calendar_name), None)
-            # A color change is reflected in the cached metadata, so drop it.
-            self._invalidate_collection_caches()
-            self._cache_collection("VEVENT", final_name, calendar, fetched_at=monotonic())
-            return {"name": final_name, "url": str(calendar.url), "color": color}
+        """Rename an event calendar and/or set its color."""
+        if new_name is not None and not new_name.strip():
+            raise InvalidEventDataError("new_name must not be empty.")
+        if new_name is None and color is None:
+            raise InvalidEventDataError("Nothing to change: give new_name and/or color.")
+        self._check_color(color)
+        return self._update_collection(calendar_name, "VEVENT", new_name, color)
 
     def list_events(
         self,
@@ -2560,12 +2579,10 @@ class CalDavService:
         search_text: str | None = None,
         tag: str | None = None,
         limit: int | None = None,
-        expand: bool = False,
         *,
-        without_reminder: bool = False,
-        without_visibility: bool = False,
-        without_tags: bool = False,
-        uid_regex: str | None = None,
+        expand: bool = False,
+        missing: list[str] | None = None,
+        linked_task: str | None = None,
     ) -> list[dict[str, Any]]:
         """Return events across one, several, or all VEVENT calendars, sorted by start.
 
@@ -2573,30 +2590,21 @@ class CalDavService:
         recurring events that have an occurrence in the window are matched
         even when their master event started long before it. With
         `expand=True`, recurring events are additionally expanded into their
-        individual occurrences within the window (requires both bounds).
-        `search_text`/`tag`/`limit` - and the cleanup filters `without_reminder`/
-        `without_visibility`/`without_tags`/`uid_regex` - filter the parsed
-        results client-side via `event_mapping.filter_events`.
+        individual occurrences within the window (requires both bounds). The
+        other arguments filter the parsed results client-side via
+        `event_mapping.filter_events` - also `linked_task`: the link is stored
+        on the event, and CalDAV has no query for it.
         """
         with self._lock:
             events = self._collect_events(calendar_names, start, end, expand)
-
-        result = event_mapping.filter_events(
+        return event_mapping.filter_events(
             events,
             search_text=search_text,
             tag=tag,
             limit=limit,
-            without_reminder=without_reminder,
-            without_visibility=without_visibility,
-            without_tags=without_tags,
-            uid_regex=uid_regex,
+            missing=missing,
+            linked_task=linked_task,
         )
-        # "source_url" is collected alongside "calendar" for `get_agenda`'s
-        # provenance (see `_collect_events`), but isn't part of this method's
-        # documented return shape - only `get_agenda` keeps it.
-        for item in result:
-            item.pop("source_url", None)
-        return result
 
     def _collect_events(
         self,
@@ -2610,26 +2618,24 @@ class CalDavService:
         Shared by `list_events` and `get_agenda` so the two can never
         disagree about which events a given (calendar_names, start, end,
         expand) selection matches - `get_agenda` applies the exact same
-        query rather than re-deriving the logic. Each parsed dict carries
-        "calendar" (the calendar's display name) and "source_url" (the
-        CalDAV URL of the specific calendar it was actually read from - the
-        *resolved* collection, so it reflects a stale-cache retry if one
-        happened, see `_with_collection`). `list_events` strips "source_url"
-        before returning; `get_agenda` keeps it, since that's what makes a
-        returned event traceable to one specific calendar even when two
-        calendars share a display name (the failure mode this was added
-        for).
+        query rather than re-deriving the logic.
 
         Must be called with `self._lock` held, like every other CalDAV op.
         """
         start_bound = self._range_bound(start, exclusive_end=False)
         end_bound = self._range_bound(end, exclusive_end=True)
+        # The server places all-day events by UTC days, or by the calendar's
+        # own zone. So an expanded query asks for a day more on both sides, and
+        # `events_in_window` cuts the answer by this server's days. Without
+        # expansion a repeating event does not say which date matched, so the
+        # window stays as it is.
+        margin = timedelta(days=1) if expand else timedelta(0)
         if expand and (start_bound is None or end_bound is None):
             raise InvalidEventDataError(
                 "Expanding recurring events requires both start and end bounds."
             )
 
-        def op(calendar: DAVCalendar) -> tuple[list[Any], str]:
+        def op(calendar: DAVCalendar) -> list[dict[str, Any]]:
             if start_bound is None and end_bound is None:
                 results = calendar.events()
             else:
@@ -2637,128 +2643,80 @@ class CalDavService:
                 # both ends present; widen an omitted side instead of
                 # passing None through (see _RANGE_MIN/_RANGE_MAX).
                 results = calendar.search(
-                    start=start_bound or _RANGE_MIN,
-                    end=end_bound or _RANGE_MAX,
+                    start=start_bound - margin if start_bound else _RANGE_MIN,
+                    end=end_bound + margin if end_bound else _RANGE_MAX,
                     event=True,
                     expand=expand,
                 )
-            return list(results), str(calendar.url)
+            return [
+                self._row(
+                    _EVENT, calendar, obj.icalendar_component if expand else _master(obj), obj.url
+                )
+                for obj in results
+            ]
 
-        targets = self._event_calendars(calendar_names)
         events: list[dict[str, Any]] = []
-        for name, target_calendar in targets:
+        for name, target_calendar in self._event_calendars(calendar_names):
             try:
                 if calendar_names is not None:
                     # Named calendars go through the cache-aware path so a
                     # stale cache entry is re-resolved once (A3).
-                    objs, source_url = self._with_collection(name, "VEVENT", op)
+                    events.extend(self._with_collection(name, "VEVENT", op))
                 else:
                     # The all-calendars case just listed everything fresh;
                     # querying the object directly also keeps two
                     # same-named calendars both reachable here.
-                    objs, source_url = op(target_calendar)
+                    events.extend(op(target_calendar))
             except TaskMcpError:
                 raise
             except caldav_error.NotFoundError as exc:
-                raise CalendarNotFoundError(f"Calendar '{name}' was not found.") from exc
+                raise self._not_found(name, "VEVENT") from exc
             except Exception as exc:
                 raise _translate(exc) from exc
-
-            for obj in objs:
-                parsed = event_mapping.parse_vevent(obj.icalendar_component)
-                parsed["calendar"] = name
-                parsed["source_url"] = source_url
-                events.append(parsed)
-
-        return events
+        if start_bound is None and end_bound is None:
+            return events
+        return event_mapping.events_in_window(
+            events, start_bound or _RANGE_MIN, end_bound or _RANGE_MAX
+        )
 
     def get_event(self, calendar_name: str, event_uid: str) -> dict[str, Any]:
-        """Return a single event, parsed into the server's event dict."""
-        with self._lock:
+        """Return a single event."""
 
-            def op(calendar: DAVCalendar):
-                return calendar.event_by_uid(event_uid)
+        def op(calendar: DAVCalendar) -> dict[str, Any]:
+            obj = calendar.event_by_uid(event_uid)
+            return self._row(_EVENT, calendar, _master(obj), obj.url)
 
-            try:
-                event_obj = self._with_collection(calendar_name, "VEVENT", op)
-            except TaskMcpError:
-                raise
-            except caldav_error.NotFoundError as exc:
-                raise EventNotFoundError(f"Event '{event_uid}' was not found.") from exc
-            except Exception as exc:
-                raise _translate(exc) from exc
-            parsed = event_mapping.parse_vevent(event_obj.icalendar_component)
-            parsed["calendar"] = calendar_name
-            return parsed
+        return self._read_one(_EVENT, calendar_name, event_uid, op)
 
-    def create_event(self, calendar_name: str, fields: event_mapping.EventFields) -> str:
-        """Create a new event in the given calendar and return its UID.
+    def create_events(
+        self, calendar_name: str, items: Sequence[event_mapping.EventFields]
+    ) -> dict[str, Any]:
+        """Create one or more events in a calendar.
 
-        If `fields.attendees` adds attendees, ORGANIZER is set to the
-        caller's own address (discovered lazily, see
-        `_get_own_organizer_address`) - Nextcloud's CalDAV server then does
-        server-side scheduling (iMIP invitation mails) once the event is
-        saved with both ORGANIZER and ATTENDEEs present.
+        For an event with attendees, ORGANIZER is set to the caller's own
+        address (discovered lazily, see `_get_own_organizer_address`) -
+        Nextcloud's CalDAV server then does server-side scheduling (iMIP
+        invitation mails) once the event is saved with both ORGANIZER and
+        ATTENDEEs present.
         """
-        if fields.title is None:
-            raise InvalidEventDataError("title is required to create an event.")
-        if fields.start is None:
-            raise InvalidEventDataError("start is required to create an event.")
-        with self._lock:
-            own_organizer = self._get_own_organizer_address() if fields.attendees else None
-            new_uid = str(uuid.uuid4())
+
+        def build(uid: str, fields: event_mapping.EventFields) -> Any:
+            if not fields.title:
+                raise InvalidEventDataError("title is required to create an event.")
+            if not fields.start:
+                raise InvalidEventDataError("start is required to create an event.")
             event = Event()
-            event.add("uid", new_uid)
+            event.add("uid", uid)
             event.add("dtstamp", datetime.now(timezone.utc))
-            event_mapping.apply_event_fields(event, fields, own_organizer=own_organizer)
+            event_mapping.apply_event_fields(
+                event, fields, own_organizer=self._organizer_for(fields)
+            )
+            return event
 
-            vcal = Calendar()
-            vcal.add("prodid", "-//nextcloud-organizer-mcp//EN")
-            vcal.add("version", "2.0")
-            _sync_vtimezones(vcal, event)
-            vcal.add_component(event)
-            ical_text = vcal.to_ical().decode("utf-8")
+        return self._create_objects(_EVENT, calendar_name, items, build)
 
-            def op(calendar: DAVCalendar):
-                calendar.save_event(ical=ical_text)
-
-            try:
-                self._with_collection(calendar_name, "VEVENT", op)
-            except TaskMcpError:
-                raise
-            except caldav_error.NotFoundError as exc:
-                raise CalendarNotFoundError(f"Calendar '{calendar_name}' was not found.") from exc
-            except Exception as exc:
-                raise _translate(exc) from exc
-            return new_uid
-
-    def update_event(
-        self, calendar_name: str, event_uid: str, fields: event_mapping.EventFields
-    ) -> None:
-        """Update only the given (non-None) fields of an existing event.
-
-        Same ORGANIZER-on-first-attendee and server-side-scheduling behavior
-        as `create_event` when `fields.attendees` sets attendees.
-        """
-        with self._lock:
-            own_organizer = self._get_own_organizer_address() if fields.attendees else None
-
-            def op(calendar: DAVCalendar):
-                event_obj = calendar.event_by_uid(event_uid)
-                event_mapping.apply_event_fields(
-                    event_obj.icalendar_component, fields, own_organizer=own_organizer
-                )
-                _sync_vtimezones(event_obj.icalendar_instance, event_obj.icalendar_component)
-                event_obj.save()
-
-            try:
-                self._with_collection(calendar_name, "VEVENT", op)
-            except TaskMcpError:
-                raise
-            except caldav_error.NotFoundError as exc:
-                raise EventNotFoundError(f"Event '{event_uid}' was not found.") from exc
-            except Exception as exc:
-                raise _translate(exc) from exc
+    def _organizer_for(self, fields: event_mapping.EventFields) -> str | None:
+        return self._get_own_organizer_address() if fields.attendees else None
 
     def respond_to_event(
         self,
@@ -2766,7 +2724,7 @@ class CalDavService:
         event_uid: str,
         response: str,
         comment: str | None = None,
-    ) -> None:
+    ) -> dict[str, Any]:
         """Set the caller's own PARTSTAT on an event they were invited to (RSVP reply).
 
         The own ATTENDEE entry is found by comparing the event's ATTENDEEs
@@ -2776,28 +2734,42 @@ class CalDavService:
         none match (the caller isn't an attendee of this event). Saves the
         event afterwards; Nextcloud's CalDAV server then propagates the reply
         to the organizer as an iMIP/iTIP REPLY, the same server-side
-        scheduling mechanism that sends the original invitations (see
-        create_event/update_event).
+        scheduling mechanism that sends the original invitations.
         """
         partstat = event_mapping.response_label_to_partstat(response)
         with self._lock:
             own_addresses = self._get_own_calendar_user_addresses()
 
-            def op(calendar: DAVCalendar):
-                event_obj = calendar.event_by_uid(event_uid)
+            def change(component: Any, repeated: bool) -> None:
                 event_mapping.apply_own_attendee_response(
-                    event_obj.icalendar_component, own_addresses, partstat, comment
+                    component, own_addresses, partstat, comment
                 )
-                event_obj.save()
 
-            try:
-                self._with_collection(calendar_name, "VEVENT", op)
-            except TaskMcpError:
-                raise
-            except caldav_error.NotFoundError as exc:
-                raise EventNotFoundError(f"Event '{event_uid}' was not found.") from exc
-            except Exception as exc:
-                raise _translate(exc) from exc
+            return self._change_events(calendar_name, [event_uid], change)
+
+    def _change_events(
+        self, calendar_name: str, uids: list[str], change: Callable[[Any, bool], None]
+    ) -> dict[str, Any]:
+        """Read each event, run `change` on it and save it.
+
+        `change` gets the event and whether this is a second attempt, after a
+        first one that may have been carried out although its answer got lost.
+        """
+        tried: set[str] = set()
+
+        def operation(calendar: DAVCalendar, uid: str) -> dict[str, Any]:
+            obj = calendar.event_by_uid(uid)
+            master = _master(obj)
+            before = mapping.series_anchor(master)
+            repeated = uid in tried
+            tried.add(uid)
+            change(master, repeated)
+            mapping.move_overrides(obj.icalendar_instance.subcomponents, master, before)
+            _sync_vtimezones(obj.icalendar_instance, master)
+            obj.save()
+            return self._row(_EVENT, calendar, master, obj.url)
+
+        return self._run_uid_batch(_EVENT, calendar_name, uids, operation)
 
     @staticmethod
     def _validate_event_patch(fields: event_mapping.EventFields) -> None:
@@ -2816,13 +2788,12 @@ class CalDavService:
         DTEND, so a timed probe would reject an all-day `end` that every
         real all-day event in the batch would have accepted. Whether the
         patch actually fits a *given* event is per-event and is reported per
-        UID, not here.
+        UID, not here; exception dates only make sense against a series, so
+        here just their spelling is checked.
         """
-        patch_fields = [f.name for f in dataclasses.fields(fields) if f.name != "clear"]
-        if not fields.clear and all(getattr(fields, name) is None for name in patch_fields):
-            raise InvalidEventDataError(
-                "No fields to update given - set at least one field, or name one in clear_fields."
-            )
+        _reject_empty_patch(fields, InvalidEventDataError)
+        for spec in _exception_date_specs(fields):
+            event_mapping._parse_datetime(spec)
 
         probe = Event()
         if fields.start is None:
@@ -2830,52 +2801,66 @@ class CalDavService:
             # the probe itself before it validates anything against it.
             all_day_end = fields.end is not None and _ALL_DAY_RE.match(fields.end) is not None
             probe.add("dtstart", date(1970, 1, 1) if all_day_end else _PROBE_START)
-        event_mapping.apply_event_fields(probe, fields)
+        event_mapping.apply_event_fields(probe, _without_exception_dates(fields))
 
-    def _batch_over_uids(
+    @staticmethod
+    def _checked_uids(kind: _Kind, uids: list[str]) -> list[str]:
+        """The UIDs of a batch without repeats, or an error if there are none or too many."""
+        unique = list(dict.fromkeys(uids or []))
+        check_batch_size(unique, param=kind.param, noun=kind.noun, error=kind.invalid_error)
+        return unique
+
+    def _run_uid_batch(
         self,
-        kind: _BatchKind,
+        kind: _Kind,
         collection_name: str,
         uids: list[str],
-        operation: Callable[[DAVCalendar, str], dict[str, Any] | None],
+        operation: Callable[[DAVCalendar, str], dict[str, Any]],
+        *,
+        failed: list[tuple[str, TaskMcpError]] | None = None,
     ) -> dict[str, Any]:
-        """Run `operation` per UID, reporting outcomes instead of aborting on the first failure.
+        """`_run_batch` for a batch of existing objects, addressed by UID."""
+        return self._run_batch(
+            kind,
+            collection_name,
+            [(uid, uid) for uid in uids],
+            operation,
+            id_key="uid",
+            failed=failed,
+        )
 
-        A dict returned by `operation` is merged into that UID's result entry,
-        for a batch whose per-object outcome is more than "it worked"
-        (`change_exdates` reports what it changed on each event, `move_tasks`
-        which route the move took).
+    def _run_batch(
+        self,
+        kind: _Kind,
+        collection_name: str,
+        entries: list[tuple[str, Any]],
+        operation: Callable[[DAVCalendar, Any], dict[str, Any]],
+        *,
+        id_key: str,
+        failed: list[tuple[str, TaskMcpError]] | None = None,
+    ) -> dict[str, Any]:
+        """Run `operation` per (label, value) entry and build the common answer.
 
-        A batch is only useful if one bad UID doesn't discard the work done
+        A batch is only useful if one bad entry doesn't discard the work done
         for the others, so a failure that belongs to a single object (unknown
         UID, edit conflict, a patch that doesn't fit *this* one, a move that
-        clashes in the target) becomes an entry in `results` and the loop
-        continues. Anything saying the whole call is broken - bad
-        credentials, transport failure, the collection itself gone - still
-        propagates, because continuing would just produce one identical
-        error per UID.
+        clashes in the target) goes to `failed` and the loop continues.
+        Anything saying the whole call is broken - bad credentials, transport
+        failure, the collection itself gone - still propagates, because
+        continuing would just produce one identical error per entry.
 
-        Each item is run through `_retry_transient`, so a proxy 502 or a
-        dropped connection costs a retry rather than an entry in the failure
-        list. Only a failure that survives those retries is reported.
+        Each entry is run through `_retry_transient`, so a proxy 502 or a
+        dropped connection costs a retry rather than a failure. Only a failure
+        that survives those retries is reported.
 
         The collection is resolved once for the whole batch. If that cached
         collection turns out to be stale, resolution is refreshed once (the
         same recovery `_with_collection` does per call) rather than reporting
         every UID as missing.
         """
-        if not uids:
-            raise kind.invalid_error(
-                f"{kind.uids_param} must not be empty - name at least one "
-                f"{kind.noun.lower()} to act on."
-            )
-        unique_uids = _dedup_strings(uids) or []
-        if len(unique_uids) > _BATCH_UID_LIMIT:
-            raise kind.invalid_error(
-                f"A batch takes at most {_BATCH_UID_LIMIT} {kind.noun.lower()} UIDs, "
-                f"got {len(unique_uids)}. Split the call into several smaller ones."
-            )
-
+        failed = [] if failed is None else failed
+        rows: list[dict[str, Any]] = []
+        done: list[str] = []
         with self._lock:
             try:
                 collection = self._get_collection(collection_name, kind.component)
@@ -2887,15 +2872,10 @@ class CalDavService:
                 raise _translate(exc) from exc
 
             refreshed = False
-            results: list[dict[str, Any]] = []
-            succeeded = 0
-            failed = 0
-
-            for uid in unique_uids:
-                detail: dict[str, Any] | None = None
+            for position, (label, value) in enumerate(entries):
                 try:
                     try:
-                        detail = _retry_transient(functools.partial(operation, collection, uid))
+                        row = _retry_transient(functools.partial(operation, collection, value))
                     except caldav_error.NotFoundError:
                         if refreshed:
                             raise
@@ -2906,215 +2886,86 @@ class CalDavService:
                         self._calendar_cache.pop((kind.component, collection_name), None)
                         self._invalidate_collection_caches()
                         collection = self._resolve_and_cache(collection_name, kind.component)
-                        detail = _retry_transient(functools.partial(operation, collection, uid))
-                except caldav_error.NotFoundError:
-                    results.append(
-                        {
-                            "uid": uid,
-                            "status": "error",
-                            "error": f"{kind.noun} '{uid}' was not found.",
-                        }
-                    )
-                    failed += 1
+                        row = _retry_transient(functools.partial(operation, collection, value))
                 except Exception as exc:
-                    translated = exc if isinstance(exc, TaskMcpError) else _translate(exc)
-                    if isinstance(translated, TaskConflictError):
-                        # `_translate` phrases this one for a single task; in a
-                        # batch the UID is what tells the caller which one.
-                        reason = (
-                            f"{kind.noun} '{uid}' was modified by another client since it was "
-                            "last read (conflicting edit). Re-read it and retry."
-                        )
-                    elif isinstance(translated, (kind.invalid_error, ObjectMoveError)):
-                        # The patch itself was validated up front, so this is
-                        # about *this* object - typically an all-day event
-                        # meeting a timed patch, or a move that found the UID
-                        # already sitting in the target. One mismatched object
-                        # must not abort a batch that is already half written.
-                        reason = str(translated)
-                    else:
-                        raise _aborted_batch(translated, kind, uid, results, unique_uids) from exc
-                    results.append({"uid": uid, "status": "error", "error": reason})
-                    failed += 1
-                    continue
+                    error = self._object_error(kind, label, exc, by_uid=id_key == "uid")
+                    if error is None:
+                        raise aborted(
+                            _translated(exc)
+                            if not isinstance(exc, caldav_error.NotFoundError)
+                            else self._not_found(collection_name, kind.component),
+                            kind.noun,
+                            label,
+                            done,
+                            [name for name, _ in entries[position:]],
+                        ) from exc
+                    failed.append((label, error))
                 else:
-                    results.append({"uid": uid, "status": "ok", **(detail or {})})
-                    succeeded += 1
+                    rows.append(row)
+                    done.append(label)
+        return answer(kind.rows_key, rows, failed, id_key=id_key)
 
-            return {
-                kind.name_key: collection_name,
-                "succeeded": succeeded,
-                "failed": failed,
-                "results": results,
-            }
-
-    def _batch_over_events(
-        self,
-        calendar_name: str,
-        event_uids: list[str],
-        operation: Callable[[DAVCalendar, str], dict[str, Any] | None],
-    ) -> dict[str, Any]:
-        """Event flavour of `_batch_over_uids`, kept for the VEVENT call sites."""
-        return self._batch_over_uids(_EVENT_BATCH, calendar_name, event_uids, operation)
+    def _object_error(
+        self, kind: _Kind, label: str, exc: Exception, *, by_uid: bool
+    ) -> TaskMcpError | None:
+        """The error to report for one object, or None if `exc` concerns the whole call."""
+        if isinstance(exc, caldav_error.NotFoundError):
+            return self._object_not_found(kind, label) if by_uid else None
+        translated = _translated(exc)
+        if isinstance(translated, TaskConflictError):
+            return TaskConflictError(
+                f"{kind.noun.capitalize()} '{label}' was modified by another client at the same "
+                "time. Read it again and retry."
+            )
+        # The patch itself was validated up front, so this is about *this*
+        # object - typically an all-day event meeting a timed patch, or a move
+        # that found the UID already sitting in the target. One mismatched
+        # object must not abort a batch that is already half written.
+        if isinstance(translated, (kind.invalid_error, ObjectMoveError)):
+            return translated
+        return None
 
     def update_events(
         self, calendar_name: str, event_uids: list[str], fields: event_mapping.EventFields
     ) -> dict[str, Any]:
-        """Apply one field patch to several events of a calendar.
+        """Apply one field patch to one or more events of a calendar.
 
         The patch is validated before the first write (`_validate_event_patch`),
         so a rejected patch leaves every event untouched instead of stopping
-        halfway through the batch. Per-event outcomes follow
-        `_batch_over_events`.
+        halfway through the batch. ORGANIZER is handled as in `create_events`.
         """
+        uids = self._checked_uids(_EVENT, event_uids)
         self._validate_event_patch(fields)
-
         with self._lock:
             # Looked up once for the whole batch - it costs a principal
             # request and is the same address for every event.
-            own_organizer = self._get_own_organizer_address() if fields.attendees else None
-
-            def operation(calendar: DAVCalendar, uid: str) -> None:
-                event_obj = calendar.event_by_uid(uid)
-                event_mapping.apply_event_fields(
-                    event_obj.icalendar_component, fields, own_organizer=own_organizer
-                )
-                _sync_vtimezones(event_obj.icalendar_instance, event_obj.icalendar_component)
-                event_obj.save()
-
-            return self._batch_over_events(calendar_name, event_uids, operation)
-
-    def change_exdates(
-        self,
-        calendar_name: str,
-        event_uids: list[str],
-        add: list[str] | None = None,
-        remove: list[str] | None = None,
-        ignore_non_occurrences: bool = True,
-    ) -> dict[str, Any]:
-        """Add and/or remove exception dates on several event series at once.
-
-        The additive counterpart of `update_events` with `exception_dates`,
-        which replaces each event's whole EXDATE set and therefore has to be
-        handed every value the series already had. Here each event is read,
-        merged and written server-side, so cancelling the same days across
-        five series costs one call carrying those days - not five reads plus
-        five rewrites of everything those series already skipped.
-
-        An event whose stored set already covers the additions (and holds none
-        of the removals) is left untouched rather than written back unchanged.
-        Per-event outcomes follow `_batch_over_events`, each carrying the
-        `apply_exdate_changes` report for that event.
-        """
-        if not add and not remove:
-            raise InvalidEventDataError("Name at least one exception date to add or remove.")
-
-        def operation(calendar: DAVCalendar, uid: str) -> dict[str, Any]:
-            event_obj = calendar.event_by_uid(uid)
-            component = event_obj.icalendar_component
-            report = event_mapping.apply_exdate_changes(
-                component,
-                add=add,
-                remove=remove,
-                ignore_non_occurrences=ignore_non_occurrences,
+            own_organizer = self._organizer_for(fields)
+            return self._change_events(
+                calendar_name,
+                uids,
+                lambda component, repeated: event_mapping.apply_event_fields(
+                    component, fields, own_organizer=own_organizer, repeated=repeated
+                ),
             )
-            if report["added"] or report["removed"]:
-                _sync_vtimezones(event_obj.icalendar_instance, component)
-                event_obj.save()
-            return report
-
-        return self._batch_over_events(calendar_name, event_uids, operation)
 
     def delete_events(self, calendar_name: str, event_uids: list[str]) -> dict[str, Any]:
-        """Permanently delete several events of a calendar.
+        """Delete events, which Nextcloud moves to its trash."""
+        uids = self._checked_uids(_EVENT, event_uids)
+        return self._delete_objects(_EVENT, calendar_name, uids)
 
-        Irreversible from this API's point of view, like `delete_event`, and
-        a batch multiplies the damage a wrong UID list does - callers should
-        confirm with the user first. Per-event outcomes follow
-        `_batch_over_events`.
-        """
-
-        def operation(calendar: DAVCalendar, uid: str) -> None:
-            calendar.event_by_uid(uid).delete()
-
-        return self._batch_over_events(calendar_name, event_uids, operation)
-
-    def delete_event(self, calendar_name: str, event_uid: str) -> None:
-        """Permanently delete an event."""
+    def move_events(
+        self, calendar_name: str, event_uids: list[str], target_calendar: str
+    ) -> dict[str, Any]:
+        """Move events to another calendar. Repeating the call is safe, as in `move_tasks`."""
+        uids = self._checked_uids(_EVENT, event_uids)
         with self._lock:
+            target = self._resolve_target_collection(target_calendar, "VEVENT")
 
-            def op(calendar: DAVCalendar):
-                event_obj = calendar.event_by_uid(event_uid)
-                event_obj.delete()
+            def operation(calendar: DAVCalendar, uid: str) -> dict[str, Any]:
+                component, url = self._move_one(calendar, target, uid, _EVENT)
+                return self._row(_EVENT, target, component, url)
 
-            try:
-                self._with_collection(calendar_name, "VEVENT", op)
-            except TaskMcpError:
-                raise
-            except caldav_error.NotFoundError as exc:
-                raise EventNotFoundError(f"Event '{event_uid}' was not found.") from exc
-            except Exception as exc:
-                raise _translate(exc) from exc
-
-    def move_event(
-        self,
-        calendar_name: str,
-        event_uid: str,
-        target_calendar: str,
-        linked_task: str | None = None,
-        clear: tuple[str, ...] | list[str] = (),
-    ) -> dict[str, str]:
-        """Move an event from one calendar to another, optionally re-linking its task.
-
-        Prefers a CalDAV MOVE request (preserving server-side URL identity and
-        ETags). Falls back to copy-then-delete if the server rejects MOVE with
-        403/405/409/501, and retries it instead if the server gives no answer
-        at all (502/503/504).
-
-        Args:
-            calendar_name: Display name of the source calendar.
-            event_uid: UID of the event to move.
-            target_calendar: Display name of the target calendar.
-            linked_task: Optional task UID to link the event to, applied
-                in the *target* calendar once the move succeeded. As in
-                `update_event`, this replaces the event's whole RELATED-TO set
-                (so any "prerequisite" link goes with it) rather than adding one
-                - `link_task_to_event` is the additive counterpart.
-            clear: Optional `("linked_task",)` to drop the event's task
-                links instead. Any other field name raises
-                `InvalidEventDataError`; use `update_event` for those.
-
-        Returns:
-            {"uid": event_uid, "from": source, "to": target,
-            "method": "MOVE" | "copied" | "already_there"}, plus
-            "hierarchy": "set" | "cleared" when the link was changed.
-        """
-        clear_link = _validate_move_clear(
-            clear,
-            _MOVE_EVENT_CLEARABLE,
-            linked_task,
-            InvalidEventDataError,
-        )
-
-        with self._lock:
-            result = self._move_object(calendar_name, event_uid, target_calendar, "VEVENT")
-            if linked_task is None and not clear_link:
-                return result
-
-            fields = event_mapping.EventFields(
-                linked_task=linked_task,
-                clear=(_MOVE_EVENT_CLEARABLE,) if clear_link else (),
-            )
-            self._apply_move_hierarchy(
-                lambda: self.update_event(target_calendar, event_uid, fields),
-                uid=event_uid,
-                target_display=result["to"],
-                kind_article="Event",
-                field_name=_MOVE_EVENT_CLEARABLE,
-                retry_tool="update_event",
-            )
-            result["hierarchy"] = "cleared" if clear_link else "set"
-            return result
+            return self._run_uid_batch(_EVENT, calendar_name, uids, operation)
 
     @staticmethod
     def _fetch_object(collection: DAVCalendar, uid: str, component: str) -> Any:
@@ -3123,78 +2974,34 @@ class CalDavService:
             return collection.event_by_uid(uid)
         return collection.get_todo_by_uid(uid)
 
-    def _move_object(
-        self, source_name: str, uid: str, target_name: str, component: str
-    ) -> dict[str, str]:
-        """Move a calendar object (VEVENT or VTODO) from one collection to another.
-
-        A move that fails transiently (a gateway status, a dropped connection)
-        is retried whole - see `_retry_transient` and `_move_one`'s
-        "already_there" recovery, which together make a lost acknowledgement
-        cost a second request rather than a misleading error.
-        """
-        with self._lock:
-            target_col = self._resolve_target_collection(target_name, component)
-            source_col = self._resolve_collection(source_name, component)
-            source_display = source_col.get_display_name() or source_name
-            target_display = target_col.get_display_name() or target_name
-            try:
-                return _retry_transient(
-                    functools.partial(
-                        self._move_one,
-                        source_col,
-                        target_col,
-                        uid,
-                        component,
-                        source_display,
-                        target_display,
-                    )
-                )
-            except caldav_error.NotFoundError as exc:
-                # `_move_one` deliberately leaves this untranslated so a batch
-                # can tell "this UID is gone" from "the cached collection is
-                # stale" (see `_batch_over_uids`); a single move has no such
-                # recovery and just reports the object as missing.
-                if component == "VEVENT":
-                    raise EventNotFoundError(f"Event '{uid}' was not found.") from exc
-                raise TaskNotFoundError(f"Task '{uid}' was not found.") from exc
-
     def _move_one(
         self,
         source_col: DAVCalendar,
         target_col: DAVCalendar,
         uid: str,
-        component: str,
-        source_display: str,
-        target_display: str,
-    ) -> dict[str, str]:
+        kind: _Kind,
+    ) -> tuple[Any, str]:
         """Move one object between two collections that are already resolved.
 
-        Split out of `_move_object` so a batch move resolves both collections
-        once and then walks its UID list through here, instead of paying two
-        name resolutions per task.
+        Returns the object's series master and its new address. An object that
+        is in the target already counts as moved, see below.
 
         Every failure that concerns only this one object is raised as an
         `ObjectMoveError` naming the state it was left in; a missing source
         object is left as caldav's own `NotFoundError` for the caller to phrase
-        (see `_move_object`). Failures that concern the whole connection - bad
+        (see `_object_error`). Failures that concern the whole connection - bad
         credentials above all - propagate as themselves.
         """
+        component = kind.component
         with self._lock:
+            source_display = self._collection_name(source_col)
+            target_display = self._collection_name(target_col)
             source_url_norm = _normalize_collection_href(str(source_col.url))
             target_url_norm = _normalize_collection_href(str(target_col.url))
 
-            if source_url_norm == target_url_norm:
-                return {
-                    "uid": uid,
-                    "from": source_display,
-                    "to": target_display,
-                    "method": "MOVE",
-                }
-
-            kind_str = "event" if component == "VEVENT" else "task"
-            kind_label = "calendar" if component == "VEVENT" else "task list"
-            kind_article = "An event" if component == "VEVENT" else "A task"
+            kind_str = kind.noun
+            kind_label = self._kind_label(component)
+            kind_article = "An event" if kind is _EVENT else "A task"
 
             def fetch_from_target() -> Any:
                 return self._fetch_object(target_col, uid, component)
@@ -3210,23 +3017,21 @@ class CalDavService:
                 # makes re-running a half-failed batch converge instead of
                 # reporting every already-moved task as gone.
                 try:
-                    fetch_from_target()
+                    moved = fetch_from_target()
                 except caldav_error.NotFoundError:
                     raise not_in_source from None
                 except TaskMcpError:
                     raise
                 except Exception as probe_exc:
                     raise _translate(probe_exc) from probe_exc
-                return {
-                    "uid": uid,
-                    "from": source_display,
-                    "to": target_display,
-                    "method": "already_there",
-                }
+                return _master(moved), str(moved.url)
             except TaskMcpError:
                 raise
             except Exception as exc:
                 raise _translate(exc) from exc
+
+            if source_url_norm == target_url_norm:
+                return _master(obj), str(obj.url)
 
             resource_name = str(obj.url).rstrip("/").split("/")[-1]
             target_url_str = str(target_col.url)
@@ -3268,12 +3073,7 @@ class CalDavService:
             else:
                 status = getattr(response, "status", None)
                 if status in (200, 201, 204):
-                    return {
-                        "uid": uid,
-                        "from": source_display,
-                        "to": target_display,
-                        "method": "MOVE",
-                    }
+                    return _master(obj), destination
                 if status == 412:
                     # `Overwrite: F` - the target already holds this UID. Not
                     # an ETag conflict (`TaskConflictError`), which is about a
@@ -3290,11 +3090,19 @@ class CalDavService:
                     # would read a source that is already gone or clash with
                     # the object now sitting in the target. Retrying the whole
                     # move is the answer instead - its source lookup then finds
-                    # the object in the target and reports "already_there".
+                    # the object in the target and counts it as moved.
                     raise TransientServerError(
                         f"Nextcloud gave no answer while moving {kind_str} '{uid}' to "
                         f"'{target_display}' (HTTP {status}); the move may or may not "
                         "have been carried out. Check both collections."
+                    )
+                if status == 404:
+                    # The object was just read from the source, so this is
+                    # Nextcloud hiding a missing permission, not a missing object.
+                    raise ObjectMoveError(
+                        f"Nextcloud refused to move {kind_str} '{uid}' (HTTP 404), it is still in "
+                        f"'{source_display}'. '{source_display}' or '{target_display}' is "
+                        "probably shared with this account read-only."
                     )
                 if status in (403, 405, 409, 501):
                     use_fallback = True
@@ -3413,22 +3221,19 @@ class CalDavService:
                         )
 
                 try:
-                    obj.delete()
-                except TaskMcpError:
-                    raise
+                    self._delete_object(obj)
                 except Exception as del_exc:
+                    if isinstance(del_exc, TaskMcpError) and not isinstance(
+                        del_exc, ReadOnlyCollectionError
+                    ):
+                        raise
                     raise ObjectMoveError(
                         f"Copied {kind_str} '{uid}' to '{target_display}', but deleting the "
                         f"original from '{source_display}' failed - it now exists in both "
                         "collections. Delete the original manually."
                     ) from del_exc
 
-                return {
-                    "uid": uid,
-                    "from": source_display,
-                    "to": target_display,
-                    "method": "copied",
-                }
+                return _master(copied), str(copied.url)
 
             # Unreachable: every branch above either returns, raises, or sets
             # use_fallback. Kept so the function has no implicit None return.
@@ -3445,7 +3250,7 @@ class CalDavService:
         calendar_name: str,
         event_uid: str,
         relation: str = "time_block",
-    ) -> None:
+    ) -> dict[str, Any]:
         """Link a task (VTODO) to an event (VEVENT) via RELATED-TO on the event.
 
         The RELATED-TO property is written on the *event*, never the task:
@@ -3459,201 +3264,19 @@ class CalDavService:
             raise InvalidEventDataError(
                 f"Unknown relation '{relation}'. Expected one of: {', '.join(_LINK_RELTYPES)}."
             )
-
+        _reject_occurrence_uid(task_uid)
         with self._lock:
             # Verify the task actually exists before writing its UID onto the
             # event - a dangling link would be invisible until someone tried
             # to follow it.
-            def check_task(calendar: DAVCalendar):
-                calendar.get_todo_by_uid(task_uid)
-
-            try:
-                self._with_collection(list_name, "VTODO", check_task)
-            except TaskMcpError:
-                raise
-            except caldav_error.NotFoundError as exc:
-                raise TaskNotFoundError(f"Task '{task_uid}' was not found.") from exc
-            except Exception as exc:
-                raise _translate(exc) from exc
-
-            def op(calendar: DAVCalendar):
-                event_obj = calendar.event_by_uid(event_uid)
-                event_mapping.add_relation(event_obj.icalendar_component, task_uid, reltype)
-                event_obj.save()
-
-            try:
-                self._with_collection(calendar_name, "VEVENT", op)
-            except TaskMcpError:
-                raise
-            except caldav_error.NotFoundError as exc:
-                raise EventNotFoundError(f"Event '{event_uid}' was not found.") from exc
-            except Exception as exc:
-                raise _translate(exc) from exc
-
-    def list_events_for_task(
-        self,
-        list_name: str,
-        task_uid: str,
-        calendar_names: list[str] | None = None,
-    ) -> list[dict[str, Any]]:
-        """Return events linked to the given task - the task-side counterpart of link_task_to_event.
-
-        The RELATED-TO link is only ever written on the event (see
-        `link_task_to_event`'s docstring for why), so there is no CalDAV
-        query that starts from a task UID and finds the events pointing at
-        it: every event in the queried calendars has to be fetched and its
-        parsed `linked_tasks` checked for `task_uid`. Verifies the
-        task exists first, same check and error as `link_task_to_event`.
-        """
-        with self._lock:
-
-            def check_task(calendar: DAVCalendar):
-                calendar.get_todo_by_uid(task_uid)
-
-            try:
-                self._with_collection(list_name, "VTODO", check_task)
-            except TaskMcpError:
-                raise
-            except caldav_error.NotFoundError as exc:
-                raise TaskNotFoundError(f"Task '{task_uid}' was not found.") from exc
-            except Exception as exc:
-                raise _translate(exc) from exc
-
-            def op(calendar: DAVCalendar):
-                return calendar.events()
-
-            targets = self._event_calendars(calendar_names)
-            events: list[dict[str, Any]] = []
-            for name, target_calendar in targets:
-                try:
-                    if calendar_names is not None:
-                        # Named calendars go through the cache-aware path so a
-                        # stale cache entry is re-resolved once (A3).
-                        objs = self._with_collection(name, "VEVENT", op)
-                    else:
-                        # The all-calendars case just listed everything fresh;
-                        # querying the object directly also keeps two
-                        # same-named calendars both reachable here.
-                        objs = op(target_calendar)
-                except TaskMcpError:
-                    raise
-                except caldav_error.NotFoundError as exc:
-                    raise CalendarNotFoundError(f"Calendar '{name}' was not found.") from exc
-                except Exception as exc:
-                    raise _translate(exc) from exc
-
-                for obj in objs:
-                    parsed = event_mapping.parse_vevent(obj.icalendar_component)
-                    if any(rel["uid"] == task_uid for rel in parsed["linked_tasks"]):
-                        parsed["calendar_name"] = name
-                        events.append(parsed)
-
-            events.sort(key=event_mapping._start_sort_key)
-            return events
-
-    def create_event_from_task(
-        self,
-        list_name: str,
-        task_uid: str,
-        calendar_name: str,
-        start: str | None = None,
-        duration_minutes: int | None = None,
-        end: str | None = None,
-        description: str | None = None,
-        reminders: list[str] | None = None,
-        visibility: str | None = None,
-    ) -> str:
-        """Create a calendar event from an existing task (timeboxing) and link them.
-
-        Title, location and tags are always copied from the task; the event
-        starts at `start` (or, if omitted, the task's due date/time). A
-        date-only start produces a one-day all-day event instead - `end`
-        must then also be a date, or absent (both left to `create_event`'s
-        own `_check_start_end_consistency`, not duplicated here).
-
-        The event's length is `end` (an explicit end) XOR `duration_minutes` (a
-        length in minutes from `start`) - passing both is rejected, since
-        they'd disagree about where the event ends. With neither, the event
-        runs 60 minutes (`duration_minutes` defaults to `None` rather than `60`
-        so a call passing neither can tell "not given" from "given as 60" -
-        both currently behave the same way, but only the former is meant to
-        keep doing so if the default ever changes). `duration_minutes` is
-        ignored for an all-day start, same as before.
-
-        `description` overrides the task's `notes` for the event's
-        description; `None` (the default) inherits `notes` unchanged, while
-        an explicit `""` clears it - `is not None`, not truthiness, decides
-        which happened. `reminders`/`visibility` pass straight through
-        to the new event.
-
-        The new event carries RELATED-TO;RELTYPE=PARENT with the task's UID
-        (the "time_block" link semantics).
-        """
-        if end is not None and duration_minutes is not None:
-            raise InvalidEventDataError(
-                "end and duration_minutes cannot both be given; pass at most one to "
-                "control how long the event runs."
+            self._read_one(
+                _TASK, list_name, task_uid, lambda calendar: calendar.get_todo_by_uid(task_uid)
             )
-        if duration_minutes is not None and duration_minutes <= 0:
-            raise InvalidEventDataError(f"duration_minutes must be > 0, got {duration_minutes}.")
-
-        with self._lock:
-            task = self.get_task(list_name, task_uid)
-
-            start_spec = start if start is not None else task.get("due_date")
-            if start_spec is None:
-                raise InvalidEventDataError(
-                    "The task has no due_date (due date); pass an explicit start "
-                    "for the event instead."
-                )
-
-            parsed_start = mapping.parse_datetime_input(start_spec, keep_zone=True)
-            if isinstance(parsed_start, datetime) and start is None:
-                # A task's due date is stored as a bare UTC instant (VTODOs
-                # keep no zone) and read back with a numeric offset, so there
-                # is no zone left to carry over - but the wall clock the caller
-                # originally typed was in the server's default zone, and a
-                # timebox should look like the event that same value would
-                # produce through `create_event`. An explicit `start` argument
-                # keeps `create_event`'s own rules instead: a named zone is
-                # preserved below, a numeric offset stays UTC.
-                parsed_start = parsed_start.astimezone(mapping.get_default_timezone())
-            if isinstance(parsed_start, datetime):
-                start_value = _zone_preserving_isoformat(parsed_start)
-                if end is not None:
-                    end_value = end
-                else:
-                    # `duration_minutes`/the 60-minute default is a real duration:
-                    # adding it to a zone-aware datetime would do wall-clock
-                    # arithmetic, stretching a block that spans a DST change by
-                    # the transition's own hour.
-                    effective_minutes = duration_minutes if duration_minutes is not None else 60
-                    parsed_end = (
-                        parsed_start.astimezone(timezone.utc) + timedelta(minutes=effective_minutes)
-                    ).astimezone(parsed_start.tzinfo)
-                    end_value = _zone_preserving_isoformat(parsed_end)
-            else:
-                # All-day due date -> one-day all-day event (inclusive end),
-                # unless an explicit end overrides it; duration_minutes has no
-                # meaning for an all-day event and is ignored either way.
-                start_value = parsed_start.isoformat()
-                end_value = end if end is not None else start_value
-
-            description_value = description if description is not None else task.get("notes")
-
-            fields = event_mapping.EventFields(
-                title=task.get("title") or "Task",
-                start=start_value,
-                end=end_value,
-                description=description_value,
-                location=task.get("location"),
-                tags=task.get("tags") or None,
-                recurrence=task.get("recurrence"),
-                reminders=reminders,
-                visibility=visibility,
-                linked_task=task_uid,
+            return self._change_events(
+                calendar_name,
+                [event_uid],
+                lambda component, _: event_mapping.add_relation(component, task_uid, reltype),
             )
-            return self.create_event(calendar_name, fields)
 
     def get_agenda(
         self,
@@ -3671,22 +3294,11 @@ class CalDavService:
         (`MCP_DEFAULT_TIMEZONE`), consistent with the rule used everywhere else
         in this server, and applied identically to the events and the tasks.
 
-        Unlike `list_events`/`list_tasks`, every returned entry also carries a
-        "source_url" key - the CalDAV URL of the exact collection (calendar or
-        task list) it came from, alongside the existing "calendar"/"list"
-        display name. A display name alone can't tell two same-named
-        collections apart (Nextcloud doesn't enforce uniqueness), so it's not
-        enough to trace a surprising agenda entry back to a real collection;
-        the URL is unambiguous. This is what makes a future "agenda shows
-        something no other tool can find" report traceable to one specific
-        collection instead of a guess. (Tasks additionally retain their
-        "list_url" from `list_tasks`).
-
         Because a CalDAV time-range REPORT resolves all-day and floating values
         in the *calendar collection's* timezone (RFC 4791 9.9) - the Nextcloud
         account's setting, which need not be `MCP_DEFAULT_TIMEZONE` - the event
-        query covers the neighbouring days as well and the local day is cut out
-        of the result here (`event_mapping.events_in_window`). Otherwise a
+        query covers the neighbouring days as well and `_collect_events` cuts
+        the local day out of the result. Otherwise a
         neighbouring day's all-day event can appear in the agenda, or a
         floating one an hour before midnight go missing, purely from the two
         zones disagreeing.
@@ -3697,42 +3309,26 @@ class CalDavService:
                 f"date must be a date-only 'YYYY-MM-DD' string, got '{date}'."
             )
 
-        day_start, day_end = event_mapping.local_day_window(parsed)
-
         with self._lock:
             self._ensure_collections()
             self._ttl_frozen = True
             try:
                 raw_events = self._collect_events(
                     calendar_names,
-                    start=(parsed - timedelta(days=1)).isoformat(),
-                    end=(parsed + timedelta(days=1)).isoformat(),
+                    start=date,
+                    end=date,
                     expand=True,
                 )
-                filtered_events = event_mapping.filter_events(
-                    raw_events, search_text=None, tag=None, limit=None
-                )
-                events = event_mapping.events_in_window(filtered_events, day_start, day_end)
+                events = event_mapping.filter_events(raw_events)
 
                 if list_names is None:
                     raw_tasks = self._tasks_from_every_list(only_open=True)
                 else:
                     raw_tasks = self._tasks_from_named_lists(list_names, only_open=True)
 
-                tasks = mapping.filter_tasks(
-                    raw_tasks,
-                    due_before=date,
-                    due_after=date,
-                    priority=None,
-                    tag=None,
-                    search_text=None,
-                    limit=None,
-                )
+                tasks = mapping.filter_tasks(raw_tasks, due_before=date, due_after=date)
             finally:
                 self._ttl_frozen = False
-
-            for task in tasks:
-                task["source_url"] = task["list_url"]
 
             return {"date": parsed.isoformat(), "events": events, "tasks": tasks}
 
@@ -3859,7 +3455,13 @@ class CalDavService:
                 # `_event_calendars(None)` just freshly listed everything, so
                 # (like list_events's all-calendars branch) query the object
                 # directly rather than going through the cache-retry path.
-                objs = target_calendar.search(start=start, end=end, event=True, expand=False)
+                # Expanded, because a repeating event is busy on its dates in
+                # the period, not on the first date of the series.
+                # One day more on both sides as in `_collect_events`.
+                day = timedelta(days=1)
+                objs = target_calendar.search(
+                    start=start - day, end=end + day, event=True, expand=True
+                )
             except TaskMcpError:
                 raise
             except caldav_error.NotFoundError as exc:
@@ -3869,7 +3471,7 @@ class CalDavService:
 
             for obj in objs:
                 interval = event_mapping.event_busy_interval(obj.icalendar_component)
-                if interval is not None:
+                if interval is not None and interval[0] < end and interval[1] > start:
                     intervals.append(interval)
 
         return event_mapping.merge_busy_intervals(intervals)
@@ -3967,14 +3569,29 @@ class CalDavService:
                 ),
             )
             self._raise_for_share_response(response, calendar_name, recipient)
+            # Nextcloud answers 200 for a recipient it does not know and shares
+            # nothing, so only the list of shares tells the two apart.
+            kind = "group" if group else "user"
+            shared_with = {
+                share["recipient"].casefold()
+                for share in self._read_shares(calendar)
+                if share["type"] == kind
+            }
+            if recipient.strip().casefold() not in shared_with:
+                raise TaskMcpError(
+                    f"Nextcloud did not share '{calendar_name}' with '{recipient}'. There is "
+                    f"probably no {kind} with this id."
+                )
 
         return {
-            "calendar_name": calendar_name,
+            "name": self._collection_name(calendar),
             "recipient": recipient,
             "write_access": write_access,
         }
 
-    def unshare_calendar(self, calendar_name: str, recipient: str, group: bool = False) -> None:
+    def unshare_calendar(
+        self, calendar_name: str, recipient: str, group: bool = False
+    ) -> dict[str, Any]:
         """Remove a user's or group's share of a task list or event calendar.
 
         A no-op (not an error) if `recipient` doesn't currently have a share
@@ -4000,6 +3617,7 @@ class CalDavService:
                 ),
             )
             self._raise_for_share_response(response, calendar_name, recipient)
+        return {"name": self._collection_name(calendar), "recipient": recipient}
 
     def _raise_for_share_response(self, response: Any, calendar_name: str, recipient: str) -> None:
         if response.status in (200, 204, 207):
@@ -4030,40 +3648,42 @@ class CalDavService:
         server.
         """
         with self._lock:
-            calendar = self._resolve_collection_any(calendar_name)
-            response = self._dav_request(
-                calendar.url,
-                "PROPFIND",
-                _invite_propfind_body(),
-                {"Content-Type": "application/xml; charset=utf-8", "Depth": "0"},
-                forbidden_message=(
-                    f"Nextcloud denied reading the shares of '{calendar_name}' (permission denied)."
-                ),
+            return self._read_shares(self._resolve_collection_any(calendar_name))
+
+    def _read_shares(self, calendar: DAVCalendar) -> list[dict[str, Any]]:
+        name = self._collection_name(calendar)
+        response = self._dav_request(
+            calendar.url,
+            "PROPFIND",
+            _invite_propfind_body(),
+            {"Content-Type": "application/xml; charset=utf-8", "Depth": "0"},
+            forbidden_message=(
+                f"Nextcloud denied reading the shares of '{name}' (permission denied)."
+            ),
+        )
+        if response.status not in (200, 207):
+            logger.warning(
+                "Unexpected share-listing response %s for calendar %s", response.status, name
             )
-            if response.status not in (200, 207):
-                logger.warning(
-                    "Unexpected share-listing response %s for calendar %s",
-                    response.status,
-                    calendar_name,
-                )
-                raise TaskMcpError(
-                    f"Nextcloud returned an unexpected error listing the shares of "
-                    f"'{calendar_name}' (HTTP {response.status})."
-                )
-            return _parse_invite_response(response.tree)
+            raise TaskMcpError(
+                f"Nextcloud returned an unexpected error listing the shares of "
+                f"'{name}' (HTTP {response.status})."
+            )
+        return _parse_invite_response(response.tree)
 
     # ------------------------------------------------------------------
     # Trash bin (Nextcloud calendar-trashbin DAV plugin)
     # ------------------------------------------------------------------
 
     def list_trash(self) -> list[dict[str, Any]]:
-        """List deleted calendar objects (tasks/events) in Nextcloud's trash bin.
+        """List deleted tasks, events, task lists and calendars, newest first.
 
         Reads Nextcloud's calendar-trashbin plugin via a `calendar-query`
         REPORT on `.../trashbin/objects/` (see `_trashbin_report_body` for
         why not PROPFIND) - a non-Nextcloud CalDAV server has no such
         collection, which is reported as a clean "not available" error
-        rather than a raw 404/405.
+        rather than a raw 404/405. Whole collections are found separately, see
+        `_deleted_collections_body`.
         """
         with self._lock:
             response = self._dav_request(
@@ -4073,16 +3693,15 @@ class CalDavService:
                 {"Content-Type": "application/xml; charset=utf-8", "Depth": "1"},
                 forbidden_message="Nextcloud denied access to the trash bin (permission denied).",
             )
-            if response.status in (404, 405):
-                raise TaskMcpError("The trash bin is not available on this server.")
-            if response.status not in (200, 207):
-                logger.warning("Unexpected trashbin listing response %s", response.status)
-                raise TaskMcpError(
-                    f"Nextcloud returned an unexpected error listing the trash bin "
-                    f"(HTTP {response.status})."
-                )
+            self._raise_for_trash_response(response)
+            collections = self._deleted_collections()
+            names = {
+                _normalize_collection_href(str(c.url)).split("/")[-2]: self._collection_name(c)
+                for c in self._list_collections()
+            }
+            names.update((item["id"], item["title"]) for item in collections)
 
-            items: list[dict[str, Any]] = []
+            items = list(collections)
             for href, props in _iter_multistatus_responses(response.tree):
                 name = unquote(href.rstrip("/").rsplit("/", 1)[-1])
                 if not _TRASH_ID_RE.match(name):
@@ -4095,63 +3714,135 @@ class CalDavService:
                 calendar_data_el = props.get(_clark(_CALDAV_NS, "calendar-data"))
                 displayname_el = props.get(_clark(_DAV_NS, "displayname"))
 
-                title, type = _derive_title_and_type(
+                title, kind = _derive_title_and_type(
                     calendar_data_el.text if calendar_data_el is not None else None
                 )
                 if title is None and displayname_el is not None and displayname_el.text:
                     title = displayname_el.text.strip()
-
+                collection = (
+                    (calendar_uri_el.text or "").strip() if calendar_uri_el is not None else ""
+                )
                 items.append(
                     {
                         "id": name,
+                        "type": kind,
                         "title": title,
-                        "type": type,
-                        "calendar": (
-                            calendar_uri_el.text.strip()
-                            if calendar_uri_el is not None and calendar_uri_el.text
-                            else None
-                        ),
+                        "list" if kind == "task" else "calendar": names.get(collection, collection),
                         "deleted_at": _parse_deleted_at(
                             deleted_el.text if deleted_el is not None else None
                         ),
                     }
                 )
-            return items
+            return sorted(items, key=lambda item: item["deleted_at"] or "", reverse=True)
 
-    def restore_from_trash(self, trash_id: str) -> None:
-        """Restore a deleted calendar object from the trash bin to its original calendar.
-
-        MOVEs the trashbin entry from `.../trashbin/objects/<trash_id>` to
-        `.../trashbin/restore/<trash_id>`; Nextcloud's server restores it to
-        its original calendar as a side effect of that move, not this method.
-        """
-        if not trash_id or not trash_id.strip():
-            raise TaskMcpError("id is required to restore an item from the trash bin.")
-
-        with self._lock:
-            source = self._trashbin_objects_url().join(trash_id)
-            destination = self._trashbin_restore_url().join(trash_id)
-            response = self._dav_request(
-                source,
-                "MOVE",
-                "",
-                {"Destination": str(destination)},
-                forbidden_message=(
-                    f"Nextcloud denied restoring trash item '{trash_id}' (permission denied)."
-                ),
+    @staticmethod
+    def _raise_for_trash_response(response: Any) -> None:
+        if response.status in (404, 405):
+            raise TaskMcpError("The trash bin is not available on this server.")
+        if response.status not in (200, 207):
+            logger.warning("Unexpected trashbin listing response %s", response.status)
+            raise TaskMcpError(
+                f"Nextcloud returned an unexpected error listing the trash bin "
+                f"(HTTP {response.status})."
             )
-            if response.status == 404:
-                raise TaskMcpError(f"Trash item '{trash_id}' was not found in the trash bin.")
-            if response.status == 405:
-                raise TaskMcpError("The trash bin is not available on this server.")
-            if response.status not in (200, 201, 204):
-                logger.warning(
-                    "Unexpected trashbin restore response %s for %s", response.status, trash_id
-                )
-                raise TaskMcpError(
-                    f"Nextcloud rejected restoring trash item '{trash_id}' "
-                    f"(HTTP {response.status})."
-                )
+
+    def _deleted_collections(self) -> list[dict[str, Any]]:
+        """The task lists and calendars in the trash, as `list_trash` entries."""
+        response = self._dav_request(
+            self._home_set_url(),
+            "PROPFIND",
+            _deleted_collections_body(),
+            {"Content-Type": "application/xml; charset=utf-8", "Depth": "1"},
+            forbidden_message="Nextcloud denied access to the trash bin (permission denied).",
+        )
+        self._raise_for_trash_response(response)
+        items: list[dict[str, Any]] = []
+        for href, props in _iter_multistatus_responses(response.tree):
+            resource_type = props.get(_clark(_DAV_NS, "resourcetype"))
+            if resource_type is None or (
+                resource_type.find(_clark(_NC_NS, "deleted-calendar")) is None
+            ):
+                continue
+            components = _parse_supported_components(
+                props.get(_clark(_CALDAV_NS, "supported-calendar-component-set"))
+            )
+            name_el = props.get(_clark(_DAV_NS, "displayname"))
+            deleted_el = props.get(_clark(_NC_NS, "deleted-at"))
+            uri = _normalize_collection_href(href).split("/")[-2]
+            items.append(
+                {
+                    "id": uri,
+                    "type": "task list" if components == {"VTODO"} else "calendar",
+                    "title": (name_el.text or uri) if name_el is not None else uri,
+                    "deleted_at": _parse_deleted_at(
+                        deleted_el.text if deleted_el is not None else None
+                    ),
+                }
+            )
+        return items
+
+    def restore_from_trash(self, ids: list[str]) -> dict[str, Any]:
+        """Bring deleted tasks, events, task lists and calendars back.
+
+        MOVEs each entry into `.../trashbin/restore/`; Nextcloud's server puts
+        it back where it came from as a side effect of that move, not this
+        method. The trash is listed first, so the answer can say what came
+        back and an unknown id is told apart from a refusal.
+        """
+        unique = list(dict.fromkeys(ids or []))
+        check_batch_size(unique, param="ids", noun="id", error=TaskMcpError)
+        with self._lock:
+            in_trash = {item["id"]: item for item in self.list_trash()}
+            restored: list[dict[str, Any]] = []
+            failed: list[tuple[str, TaskMcpError]] = []
+            try:
+                for position, trash_id in enumerate(unique):
+                    item = in_trash.get(trash_id)
+                    if item is None:
+                        failed.append(
+                            (trash_id, TaskMcpError(f"'{trash_id}' is not in the trash."))
+                        )
+                        continue
+                    try:
+                        self._restore_one(trash_id, item)
+                    except (
+                        ConnectionFailedError,
+                        AuthenticationFailedError,
+                        TransientServerError,
+                    ) as exc:
+                        done = [str(row["id"]) for row in restored]
+                        raise aborted(exc, "id", trash_id, done, unique[position:]) from exc
+                    except TaskMcpError as exc:
+                        failed.append((trash_id, exc))
+                    else:
+                        restored.append(item)
+            finally:
+                # A restored task list or calendar is a new entry in the listing.
+                self._calendar_cache.clear()
+                self._invalidate_collection_caches()
+            return answer("items", restored, failed, id_key="id")
+
+    def _restore_one(self, trash_id: str, item: dict[str, Any]) -> None:
+        if item["type"] in ("task list", "calendar"):
+            source = self._home_set_url().join(f"{quote(trash_id)}/")
+        else:
+            source = self._trashbin_objects_url().join(trash_id)
+        response = self._dav_request(
+            source,
+            "MOVE",
+            "",
+            {"Destination": str(self._trashbin_restore_url().join(quote(trash_id)))},
+            forbidden_message=(
+                f"Nextcloud denied restoring '{item['title']}' (permission denied)."
+            ),
+        )
+        if response.status not in (200, 201, 204):
+            logger.warning(
+                "Unexpected trashbin restore response %s for %s", response.status, trash_id
+            )
+            raise TaskMcpError(
+                f"Nextcloud did not restore '{item['title']}' (HTTP {response.status})."
+            )
 
     # ------------------------------------------------------------------
     # ICS import / export
@@ -4203,7 +3894,10 @@ class CalDavService:
                             seen_tzids.add(tzid)
                     merged.add_component(component)
 
-            return {"calendar_name": calendar_name, "ics": merged.to_ical().decode("utf-8")}
+            return {
+                "name": self._collection_name(calendar),
+                "ics": merged.to_ical().decode("utf-8"),
+            }
 
     def import_ics(self, calendar_name: str, ics: str) -> dict[str, Any]:
         """Import ICS text into a task list or event calendar.
@@ -4266,7 +3960,7 @@ class CalDavService:
                 imported += 1
 
         return {
-            "calendar_name": calendar_name,
+            "name": self._collection_name(calendar),
             "imported": imported,
             "skipped": skipped,
         }

@@ -12,8 +12,8 @@
 <p align="center">
   <a href="https://pypi.org/project/nextcloud-organizer-mcp/"><img alt="PyPI" src="https://img.shields.io/pypi/v/nextcloud-organizer-mcp"></a>
   <a href="https://github.com/Vando-sketch/Nextcloud-Organizer-MCP/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Vando-sketch/Nextcloud-Organizer-MCP/actions/workflows/ci.yml/badge.svg"></a>
-  <img alt="Python 3.10+" src="https://img.shields.io/pypi/pyversions/nextcloud-organizer-mcp">
-  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-blue"></a>
+  <img alt="Python 3.11+" src="https://img.shields.io/pypi/pyversions/nextcloud-organizer-mcp">
+  <a href="https://github.com/Vando-sketch/Nextcloud-Organizer-MCP/blob/main/LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-blue"></a>
 </p>
 
 <p align="center">
@@ -25,115 +25,166 @@
 
 <!-- mcp-name: io.github.Vando-sketch/nextcloud-organizer-mcp -->
 
-Ask in plain language, and your own Nextcloud changes. No copy-paste, no
-third-party calendar service: the data stays on your server and the tools talk
-to it over standard CalDAV and the Notes REST API.
+Ask Claude in plain language, and it reads and changes your own Nextcloud. Your tasks, events
+and notes stay there, and you see them in the normal Nextcloud apps.
 
 > Community project, not affiliated with or endorsed by Nextcloud GmbH.
 > Formerly `nextcloud-task-mcp`.
 
 ## What you can say
 
-| You say | What happens |
+| You say | What Claude uses |
 |---|---|
-| "Add a high-priority task: finish the Q4 report by Thursday 5pm, remind me 2 hours before." | `create_task` with due date, priority and a `VALARM` reminder |
-| "Add a weekly team sync, Mondays 10:00." | `create_event` with an `RRULE` |
-| "Block Thursday 9-11 for the report." | `create_event_from_task` &mdash; a linked time block, task and event stay connected |
-| "What does my Thursday look like?" | `get_agenda` &mdash; events (recurring ones expanded) and due tasks in one answer |
-| "Start a note for the Q4 report, then update just the status section." | `create_note`, `update_note_section` |
+| "Add a high-priority task: finish the Q4 report by Thursday 5pm, remind me 2 hours before." | `create_tasks` |
+| "Add a weekly team sync, Mondays 10:00 for 30 minutes." | `create_events` |
+| "Block Thursday 9-11 to work on the report." | `create_events`, linked to the task |
+| "What does my Thursday look like?" | `get_agenda` |
+| "Start a note for the Q4 report with an outline." | `create_notes` |
 
-What Claude wrote shows up in the normal Nextcloud apps, immediately:
+This is how Nextcloud looks after the demo above:
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/Vando-sketch/Nextcloud-Organizer-MCP/main/assets/demo/calendar.png" alt="Nextcloud Calendar showing the 9-11 time block and the task deadline" width="820">
+  <img src="https://raw.githubusercontent.com/Vando-sketch/Nextcloud-Organizer-MCP/main/assets/demo/calendar.png" alt="Nextcloud Calendar showing the weekly team sync, the 9-11 time block and the task deadline" width="820">
 </p>
 <p align="center">
   <img src="https://raw.githubusercontent.com/Vando-sketch/Nextcloud-Organizer-MCP/main/assets/demo/tasks.png" alt="Nextcloud Tasks showing the high-priority task with its tag and due date" width="820">
 </p>
 <p align="center">
-  <img src="https://raw.githubusercontent.com/Vando-sketch/Nextcloud-Organizer-MCP/main/assets/demo/notes.png" alt="Nextcloud Notes showing the note after a single-section update" width="820">
+  <img src="https://raw.githubusercontent.com/Vando-sketch/Nextcloud-Organizer-MCP/main/assets/demo/notes.png" alt="Nextcloud Notes showing the note after its status section was updated" width="820">
 </p>
 
 <!-- Slot for real Claude chat recordings (web + mobile): see assets/demo/README.md for the shot list. -->
 
 ## Features
 
-- **Tasks** (VTODO): priorities, tags, reminders, subtasks, recurrence with exception dates, four-state status, batch update/delete/move.
-- **Calendars and events** (VEVENT): recurring events, attendees and RSVP, free/busy, sharing, ICS import/export, birthdays, batch operations, trash bin.
-- **Timeboxing**: turn a task into a calendar block and keep both linked.
-- **Notes**: create, search, append, replace a passage or a single Markdown section.
-- **Combined day agenda**: events and due tasks together.
-- **Safe by default**: OAuth 2.1 with a password consent page, `https://` enforced for Nextcloud, clean error messages instead of stack traces.
-- **51 tools** in total, documented in the [tool reference](docs/tools.md).
+- **Tasks**: priorities, tags, reminders, subtasks and repeating tasks. Completing a repeating
+  task moves it to its next date.
+- **Calendar**: repeating events, invitations, free and busy times, sharing, import and export.
+- **Time blocks**: reserve time for a task in your calendar. Both stay linked.
+- **Day agenda**: events and due tasks in one answer.
+- **Notes**: create, search and append, or replace a single passage or section.
+- **Many at once**: create, change, complete, move or delete up to 200 entries in one call.
+- **Careful with deletes**: a task with subtasks, or a list with something in it, is not deleted
+  right away. Claude is told what would go with it. Claude can also restore tasks, events and
+  whole lists from the Nextcloud trash, but not notes.
+- **Links** (off by default): answers link to the entry in Nextcloud.
+- **Files** (off by default): Claude can list, search and read files, only in the folders you
+  allow. It cannot change them.
 
-## Compatibility
-
-| Client | Status |
-|---|---|
-| Claude (claude.ai web) as a custom connector | Supported, connector and consent flow tested against claude.ai |
-| Claude mobile and Cowork | Use the same connector as web; not tested separately |
-| Claude Desktop via [`mcp-remote`](https://github.com/geelen/mcp-remote) | Documented in the [deployment guide](docs/deployment.md#5-connect-claude) |
-| Other MCP clients and model providers | Not tested yet, planned |
-
-The server speaks standard Streamable HTTP MCP with OAuth 2.1 (Dynamic Client
-Registration + PKCE), so other clients may work. The OAuth redirect allow-list
-defaults to `claude.ai` and `claude.com`; other clients need
-`MCP_OAUTH_ALLOWED_REDIRECT_DOMAINS` set. Reports from other clients are welcome.
+All 41 tools, and the 3 for files, are in the [tool reference](https://github.com/Vando-sketch/Nextcloud-Organizer-MCP/blob/main/docs/tools.md). Links and files
+are turned on in the [optional settings](https://github.com/Vando-sketch/Nextcloud-Organizer-MCP/blob/main/docs/deployment.md#optional-settings).
 
 ## Quick start
 
-Requires Python 3.10+ and a Nextcloud with the Calendar/Tasks and Notes apps.
+You need a Nextcloud with the Calendar, Tasks and Notes apps, and an **app password**: in
+Nextcloud open **Settings → Security → Devices & sessions** and create one. Never use your
+account password.
+
+**Claude Desktop or Claude Code on your computer.** Claude starts the server itself. You only
+need [uv](https://docs.astral.sh/uv/getting-started/installation/):
 
 ```bash
-uv tool install nextcloud-organizer-mcp   # or: pipx install nextcloud-organizer-mcp
+claude mcp add --scope user nextcloud \
+  -e NEXTCLOUD_BASE_URL=https://cloud.example.com \
+  -e NEXTCLOUD_USERNAME=your-username \
+  -e NEXTCLOUD_APP_PASSWORD=your-app-password \
+  -- uvx nextcloud-organizer-mcp stdio
 ```
 
-Create an app password under **Settings → Security → Devices & sessions** (never
-your account password), then set:
+[Claude Desktop](https://github.com/Vando-sketch/Nextcloud-Organizer-MCP/blob/main/docs/deployment.md#1-on-your-computer) takes the same values in its
+configuration file.
+
+**claude.ai and the phone app.** These connect from Anthropic's servers, so the server needs
+a public HTTPS address. With Docker and [Tailscale](https://tailscale.com/download) on a
+machine that stays on, you need no domain and no open port:
 
 ```bash
-export NEXTCLOUD_BASE_URL=https://cloud.example.com
-export NEXTCLOUD_USERNAME=your-username
-export NEXTCLOUD_APP_PASSWORD=your-app-password
-export PUBLIC_BASE_URL=https://your-host.ts.net   # the URL clients use
-export MCP_OAUTH_PASSWORD=a-long-random-password  # required unless local
+sudo tailscale funnel --bg 8000   # prints your public address
+curl -LO https://raw.githubusercontent.com/Vando-sketch/Nextcloud-Organizer-MCP/main/compose.yaml
+# create .env with the five settings, see the setup guide
+docker compose up -d
 ```
 
-```bash
-nextcloud-organizer-mcp     # listens on 127.0.0.1:8000, path /mcp
-```
+Then open **Settings → Connectors → Add custom connector** in Claude, add
+`<your address>/mcp`, and enter your password on the page that opens. The
+[setup guide](https://github.com/Vando-sketch/Nextcloud-Organizer-MCP/blob/main/docs/deployment.md#2-for-claudeai-and-your-phone) has each step.
 
-From a checkout instead: `uv sync && cp .env.example .env`, edit `.env`, then
-`uv run nextcloud-organizer-mcp`. Every setting is documented in
-[`.env.example`](.env.example). `NEXTCLOUD_BASE_URL` must be `https://` unless it
-points at a local address.
+**Your own domain, or something else?** Use the same Docker setup
+[behind your reverse proxy](https://github.com/Vando-sketch/Nextcloud-Organizer-MCP/blob/main/docs/deployment.md#3-on-your-own-domain), or see
+[other setups](https://github.com/Vando-sketch/Nextcloud-Organizer-MCP/blob/main/docs/deployment-advanced.md): systemd without Docker, Cloudflare Tunnel, a
+path on your Nextcloud address, a local HTTP server.
 
-Then expose the server (the [deployment guide](docs/deployment.md) uses Tailscale
-Funnel for TLS) and add it in Claude under **Settings → Connectors → Add custom
-connector** with the URL `<PUBLIC_BASE_URL>/mcp`. Leave Client ID and Secret blank
-and enter your `MCP_OAUTH_PASSWORD` on the consent page that opens. Details:
-[Authentication](docs/authentication.md#registering-the-connector-in-claude).
+**Not in Central Europe?** Set `MCP_DEFAULT_TIMEZONE`, for example to `America/New_York`, next to
+the other settings. The default is `Europe/Berlin`, so "at 9" would mean 9 in Berlin.
 
-## How it works
+## New in 1.0.0
+
+Claude needs less than half the tokens for the same requests:
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Vando-sketch/Nextcloud-Organizer-MCP/main/assets/benchmark/before-after-dark.svg">
+    <img alt="Tokens for the same eight requests: 852,000 with version 0.2.2, 362,000 with version 1.0.0" src="https://raw.githubusercontent.com/Vando-sketch/Nextcloud-Organizer-MCP/main/assets/benchmark/before-after-light.svg" width="820">
+  </picture>
+</p>
+
+Measured with Claude Sonnet 5.6. All results were correct with both versions. In apps that load
+tools on demand, such as Claude Code, it is 43% less. [How this was measured](https://github.com/Vando-sketch/Nextcloud-Organizer-MCP/blob/main/assets/benchmark/README.md)
+
+There are 41 tools instead of 51, and most names changed. Your setup stays as it is. If you
+wrote prompts that name a tool, see [Coming from 0.2.x](https://github.com/Vando-sketch/Nextcloud-Organizer-MCP/blob/main/docs/tools.md#coming-from-02x).
+Everything else is in the [changelog](https://github.com/Vando-sketch/Nextcloud-Organizer-MCP/blob/main/CHANGELOG.md).
+
+## Security and privacy
+
+With a public address it works like this. On your own computer, Claude starts the server directly.
 
 ```
 Claude ── HTTPS + OAuth 2.1 ──► your server (this project) ── CalDAV / Notes API ──► Nextcloud
 ```
 
-- One CalDAV connection is opened at startup and reused for every request.
-- No tool or CalDAV logic runs until a request carries a valid access token.
-- The server binds to a local HTTP port and does not handle TLS itself.
-- Timestamps use `MCP_DEFAULT_TIMEZONE` (default `Europe/Berlin`); naive inputs are interpreted in it.
+- The server keeps no copy of your tasks, events, notes or files. What Claude looks up becomes
+  part of your chat with Claude, like anything you type there.
+- You can revoke the app password in Nextcloud at any time.
+- A server with a public address asks for your password when you connect Claude. Without that
+  login nobody reaches a tool.
+- The server only connects to a Nextcloud with `https://`, unless it is on the same machine or
+  you turn this check off.
+
+Found a security problem? Please report it as described in the
+[security policy](https://github.com/Vando-sketch/Nextcloud-Organizer-MCP/blob/main/SECURITY.md).
+
+## Compatibility
+
+Tested with Nextcloud 35, Calendar 6.7, Tasks 0.18 and Notes 6.1.
+
+| Client | Status |
+|---|---|
+| claude.ai (web) as a custom connector | Tested over Tailscale Funnel |
+| Claude mobile, Cowork and Claude Desktop with that connector | Same connection as claude.ai, not tested separately |
+| Claude Code, server on the same computer | Tested |
+| Claude Code, server on a public address | Automated tests only |
+| Claude Desktop, server on the same computer | Documented, not tested |
+| Other MCP clients | Not tested |
+
+The server speaks standard MCP over stdio or Streamable HTTP with OAuth 2.1 (Dynamic Client
+Registration and PKCE), so other clients may work. A client that runs on another website
+needs its domain in `MCP_OAUTH_ALLOWED_REDIRECT_DOMAINS`. If you try one, please tell us in
+[issue 67](https://github.com/Vando-sketch/Nextcloud-Organizer-MCP/issues/67). The
+[verification record](https://github.com/Vando-sketch/Nextcloud-Organizer-MCP/blob/main/docs/deployment-verification.md) says what was tested and how.
 
 ## Documentation
 
-- [Deployment guide](docs/deployment.md) &mdash; Ubuntu LXC + Tailscale + systemd + Claude connector setup
-- [Authentication](docs/authentication.md) &mdash; OAuth model, consent page, local security patches
-- [Tool reference](docs/tools.md) &mdash; all tools with parameters, examples and error messages
-- [Architecture](docs/architecture.md) &mdash; module layout, request flow, design decisions
-- [Contributing](CONTRIBUTING.md) &mdash; dev setup, checks, branches (`main` released, `dev` active)
-- [Changelog](CHANGELOG.md) &middot; [Security policy](SECURITY.md)
+- [Setup guide](https://github.com/Vando-sketch/Nextcloud-Organizer-MCP/blob/main/docs/deployment.md): the three ways to run the server, connecting Claude, updates, logins
+- [Troubleshooting](https://github.com/Vando-sketch/Nextcloud-Organizer-MCP/blob/main/docs/troubleshooting.md): the check for your setup, and known errors
+- [Tool reference](https://github.com/Vando-sketch/Nextcloud-Organizer-MCP/blob/main/docs/tools.md): all tools with inputs, answers and errors
+- [All settings](https://github.com/Vando-sketch/Nextcloud-Organizer-MCP/blob/main/.env.example)
+- [Other setups](https://github.com/Vando-sketch/Nextcloud-Organizer-MCP/blob/main/docs/deployment-advanced.md): systemd, Cloudflare Tunnel, a path on your Nextcloud address, local HTTP
+- [Running in Docker](https://github.com/Vando-sketch/Nextcloud-Organizer-MCP/blob/main/docs/docker.md): image, compose file, stored data
+- [Authentication](https://github.com/Vando-sketch/Nextcloud-Organizer-MCP/blob/main/docs/authentication.md): how the login works
+- [Architecture](https://github.com/Vando-sketch/Nextcloud-Organizer-MCP/blob/main/docs/architecture.md): modules, request flow, design decisions
+- [Contributing](https://github.com/Vando-sketch/Nextcloud-Organizer-MCP/blob/main/CONTRIBUTING.md): development setup, checks, branches
 
 ## License
 
-[MIT](LICENSE)
+[MIT](https://github.com/Vando-sketch/Nextcloud-Organizer-MCP/blob/main/LICENSE)

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 from datetime import date, datetime, timedelta, timezone
+from types import SimpleNamespace
+from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import pytest
@@ -870,7 +872,7 @@ def test_non_canonical_date_strings_are_not_treated_as_all_day(text):
     assert type(result) is not date
 
 
-# --- Naive datetimes are UTC (B2) ---
+# --- Naive datetimes mean the server's default timezone (B2) ---
 
 
 def test_naive_datetime_input_is_interpreted_in_default_timezone():
@@ -1095,6 +1097,88 @@ def test_due_filter_bounds_are_real_readings_in_a_midnight_transition_zone():
     )
 
 
+@pytest.mark.parametrize(
+    ("day", "hours"),
+    [
+        ("2026-03-29", 23),  # spring forward
+        ("2026-10-25", 25),  # fall back
+    ],
+)
+def test_due_filter_bounds_span_the_real_length_of_a_dst_day(day, hours):
+    """A day's bounds are its first and last second, however long the day is."""
+    start = mapping._to_comparable_datetime(day, end_of_day=False)
+    end = mapping._to_comparable_datetime(day, end_of_day=True)
+
+    assert (start.hour, start.minute, start.second) == (0, 0, 0)
+    assert (end.hour, end.minute, end.second) == (23, 59, 59)
+    elapsed = end.astimezone(timezone.utc) - start.astimezone(timezone.utc)
+    assert elapsed == timedelta(hours=hours, seconds=-1)
+
+
+def test_filter_tasks_date_bounds_follow_the_default_zone_on_dst_days():
+    """`due_before` a spring-forward date keeps a 23:30 task, drops the next midnight."""
+    tasks = [
+        _task("last-minute", "2026-03-29T23:30:00+02:00"),
+        _task("next-midnight", "2026-03-30T00:00:00+02:00"),
+        _task("previous-day", "2026-03-28T23:59:00+01:00"),
+    ]
+
+    before = mapping.filter_tasks(tasks, due_before="2026-03-29")
+    after = mapping.filter_tasks(tasks, due_after="2026-03-29")
+
+    assert [t["uid"] for t in before] == ["previous-day", "last-minute"]
+    assert [t["uid"] for t in after] == ["last-minute", "next-midnight"]
+
+
+def test_filter_tasks_date_bounds_follow_a_non_default_zone():
+    """The same instant is on different days in Berlin and New York."""
+    tasks = [_task("late-evening", "2026-07-20T21:00:00-04:00")]  # 03:00 on the 21st in Berlin
+
+    # Berlin (the default): it is the 21st.
+    assert len(mapping.filter_tasks(tasks, due_after="2026-07-21")) == 1
+    assert mapping.filter_tasks(tasks, due_before="2026-07-20") == []
+
+    # New York: it is still the 20th.
+    mapping.set_default_timezone("America/New_York")
+    assert len(mapping.filter_tasks(tasks, due_before="2026-07-20")) == 1
+    assert mapping.filter_tasks(tasks, due_after="2026-07-21") == []
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("2026-01-20T14:00:00", "2026-01-20T14:00:00-05:00"),
+        ("2026-07-20T14:00:00", "2026-07-20T14:00:00-04:00"),
+        # New York springs forward on 2026-03-08: 02:30 never happens there.
+        ("2026-03-08T02:30:00", "2026-03-08T03:30:00-04:00"),
+    ],
+)
+def test_naive_input_follows_a_non_default_zone_and_reads_back_in_it(text, expected):
+    mapping.set_default_timezone("America/New_York")
+    todo = _new_todo()
+    _apply(todo, title="T", due_date=text)
+
+    assert mapping.parse_vtodo(todo)["due_date"] == expected
+
+
+def test_all_day_dates_stay_bare_in_a_zone_far_from_utc():
+    mapping.set_default_timezone("Pacific/Kiritimati")  # UTC+14
+    todo = _new_todo()
+    _apply(todo, title="T", start_date="2026-07-20", due_date="2026-07-21")
+
+    parsed = mapping.parse_vtodo(todo)
+
+    assert (parsed["start_date"], parsed["due_date"]) == ("2026-07-20", "2026-07-21")
+
+
+def test_fall_back_wall_time_on_the_repeated_hour_resolves_to_the_first_occurrence():
+    """The repeated 02:30 of 2026-10-25 reads back with the earlier (+02:00) offset."""
+    todo = _new_todo()
+    _apply(todo, title="T", due_date="2026-10-25T02:30:00")
+
+    assert mapping.parse_vtodo(todo)["due_date"] == "2026-10-25T02:30:00+02:00"
+
+
 def test_absolute_reminder_is_written_to_the_wire_in_utc():
     """RFC 5545 demands a UTC absolute TRIGGER - only the *display* is local."""
     todo = _new_todo()
@@ -1156,75 +1240,27 @@ def test_invalid_input_raises():
 # --- Field clearing (B3) ---
 
 
-def test_clear_removes_due_date():
+@pytest.mark.parametrize(
+    ("field", "set_kwargs", "prop"),
+    [
+        ("due_date", {"due_date": "2026-07-20"}, "due"),
+        ("start_date", {"start_date": "2026-07-01"}, "dtstart"),
+        ("priority", {"priority": "high"}, "priority"),
+        ("progress_percent", {"progress_percent": 42}, "percent-complete"),
+        ("location", {"location": "Office"}, "location"),
+        ("url", {"url": "https://example.com"}, "url"),
+        ("tags", {"tags": ["a", "b"]}, "categories"),
+        ("notes", {"notes": "Note"}, "description"),
+        ("visibility", {"visibility": "private"}, "class"),
+        ("parent_task", {"parent_task": "parent-uid"}, "related-to"),
+    ],
+)
+def test_clear_removes_the_property(field, set_kwargs, prop):
     todo = _new_todo()
-    _apply(todo, due_date="2026-07-20")
-    assert "due" in todo
-    mapping.apply_task_fields(todo, TaskFields(clear=("due_date",)))
-    assert "due" not in todo
-
-
-def test_clear_removes_start_date():
-    todo = _new_todo()
-    _apply(todo, start_date="2026-07-01")
-    mapping.apply_task_fields(todo, TaskFields(clear=("start_date",)))
-    assert "dtstart" not in todo
-
-
-def test_clear_removes_priority():
-    todo = _new_todo()
-    _apply(todo, priority="high")
-    mapping.apply_task_fields(todo, TaskFields(clear=("priority",)))
-    assert "priority" not in todo
-
-
-def test_clear_removes_percent_complete():
-    todo = _new_todo()
-    _apply(todo, progress_percent=42)
-    mapping.apply_task_fields(todo, TaskFields(clear=("progress_percent",)))
-    assert "percent-complete" not in todo
-
-
-def test_clear_removes_location():
-    todo = _new_todo()
-    _apply(todo, location="Office")
-    mapping.apply_task_fields(todo, TaskFields(clear=("location",)))
-    assert "location" not in todo
-
-
-def test_clear_removes_url():
-    todo = _new_todo()
-    _apply(todo, url="https://example.com")
-    mapping.apply_task_fields(todo, TaskFields(clear=("url",)))
-    assert "url" not in todo
-
-
-def test_clear_removes_categories():
-    todo = _new_todo()
-    _apply(todo, tags=["a", "b"])
-    mapping.apply_task_fields(todo, TaskFields(clear=("tags",)))
-    assert "categories" not in todo
-
-
-def test_clear_removes_description():
-    todo = _new_todo()
-    _apply(todo, notes="Note")
-    mapping.apply_task_fields(todo, TaskFields(clear=("notes",)))
-    assert "description" not in todo
-
-
-def test_clear_removes_class():
-    todo = _new_todo()
-    _apply(todo, visibility="private")
-    mapping.apply_task_fields(todo, TaskFields(clear=("visibility",)))
-    assert "class" not in todo
-
-
-def test_clear_removes_related_to():
-    todo = _new_todo()
-    _apply(todo, parent_task="parent-uid")
-    mapping.apply_task_fields(todo, TaskFields(clear=("parent_task",)))
-    assert "related-to" not in todo
+    _apply(todo, **set_kwargs)
+    assert prop in todo
+    mapping.apply_task_fields(todo, TaskFields(clear=(field,)))
+    assert prop not in todo
 
 
 def test_clear_removes_all_alarms():
@@ -1254,7 +1290,7 @@ def test_clear_unknown_field_raises():
 def test_clear_title_raises():
     """Clearing the title is not supported - "title" isn't a valid clear name."""
     todo = _new_todo()
-    with pytest.raises(InvalidTaskDataError):
+    with pytest.raises(InvalidTaskDataError, match="Unknown"):
         mapping.apply_task_fields(todo, TaskFields(clear=("title",)))
 
 
@@ -1375,41 +1411,69 @@ def test_recurrence_empty_result_is_invalid():
         mapping.parse_rrule_text("not-a-valid-rrule")
 
 
-def test_recurrence_semantic_validations():
+@pytest.mark.parametrize(
+    ("rule", "message"),
+    [
+        ("INTERVAL=2", "FREQ"),
+        ("FREQ=WEEKLY;FREQ=DAILY", "Duplicate"),
+        ("FREQ=WEEKLY;INTERVAL=0", "INTERVAL must be >= 1"),
+        ("FREQ=WEEKLY;COUNT=0", "COUNT must be >= 1"),
+        ("FREQ=WEEKLY;BYMONTHDAY=0", "BYMONTHDAY cannot be 0"),
+        ("FREQ=WEEKLY;BYMONTH=13", "BYMONTH must be between 1 and 12"),
+        ("FREQ=WEEKLY;BYHOUR=99", "BYHOUR must be between 0 and 23"),
+        ("FREQ=WEEKLY;UNTIL=20261231T000000Z;COUNT=5", "UNTIL and COUNT"),
+        ("FREQ=WEEKLY;UNKNOWN=1", "Unknown"),
+        ("FREQ=WEEKLY;UNTIL=20260101T000000Z", "UNTIL cannot be before the start date"),
+        # A part without '=' is not silently skipped the way vRecur would.
+        ("FREQ=WEEKLY;BYDAY", "Could not parse recurrence"),
+    ],
+)
+def test_recurrence_semantic_validations(rule, message):
     todo = _new_todo()
     _apply(todo, title="T", start_date="2026-07-20")
 
-    # Missing FREQ
-    with pytest.raises(InvalidTaskDataError, match="FREQ"):
-        _apply(todo, recurrence="INTERVAL=2")
+    with pytest.raises(InvalidTaskDataError, match=message):
+        _apply(todo, recurrence=rule)
 
-    # Duplicate parts
-    with pytest.raises(InvalidTaskDataError, match="Duplicate"):
-        _apply(todo, recurrence="FREQ=WEEKLY;FREQ=DAILY")
 
-    # Values
-    with pytest.raises(InvalidTaskDataError, match="INTERVAL must be >= 1"):
-        _apply(todo, recurrence="FREQ=WEEKLY;INTERVAL=0")
-    with pytest.raises(InvalidTaskDataError, match="COUNT must be >= 1"):
-        _apply(todo, recurrence="FREQ=WEEKLY;COUNT=0")
-    with pytest.raises(InvalidTaskDataError, match="BYMONTHDAY cannot be 0"):
-        _apply(todo, recurrence="FREQ=WEEKLY;BYMONTHDAY=0")
-    with pytest.raises(InvalidTaskDataError, match="BYMONTH must be between 1 and 12"):
-        _apply(todo, recurrence="FREQ=WEEKLY;BYMONTH=13")
-    with pytest.raises(InvalidTaskDataError, match="BYHOUR must be between 0 and 23"):
-        _apply(todo, recurrence="FREQ=WEEKLY;BYHOUR=99")
+@pytest.mark.parametrize("rule", ["FREQ=WEEKLY;", "FREQ=WEEKLY;;BYDAY=MO"])
+def test_recurrence_ignores_empty_parts_between_semicolons(rule):
+    assert mapping.parse_rrule_text(rule)["FREQ"] == ["WEEKLY"]
 
-    # UNTIL and COUNT together
-    with pytest.raises(InvalidTaskDataError, match="UNTIL and COUNT"):
-        _apply(todo, recurrence="FREQ=WEEKLY;UNTIL=20261231T000000Z;COUNT=5")
 
-    # Unknown parts
-    with pytest.raises(InvalidTaskDataError, match="Unknown"):
-        _apply(todo, recurrence="FREQ=WEEKLY;UNKNOWN=1")
+def test_recurrence_the_parser_cannot_read_is_rejected(monkeypatch):
+    """`vRecur.from_ical` raising (rather than returning an empty rule) is
+    reported as the same unparseable-recurrence error."""
 
-    # UNTIL before anchor
+    def _boom(_text):
+        raise ValueError("bad rule")
+
+    monkeypatch.setattr(mapping.vRecur, "from_ical", _boom)
+
+    with pytest.raises(InvalidTaskDataError, match="Could not parse recurrence"):
+        mapping.parse_rrule_text("FREQ=WEEKLY")
+
+
+@pytest.mark.parametrize(
+    "until",
+    [
+        "20260709",  # a bare date against a datetime anchor
+        "20260709T000000",  # a floating UNTIL is read as UTC
+        "20260709T000000Z",
+    ],
+)
+def test_until_before_a_datetime_anchor_is_rejected_in_every_spelling(until):
+    anchor = datetime(2026, 7, 10, 9, 0, tzinfo=timezone.utc)
+
     with pytest.raises(InvalidTaskDataError, match="UNTIL cannot be before the start date"):
-        _apply(todo, recurrence="FREQ=WEEKLY;UNTIL=20260101T000000Z")
+        mapping.parse_rrule_text(f"FREQ=DAILY;UNTIL={until}", anchor=anchor)
+
+
+def test_until_on_or_after_a_datetime_anchor_is_accepted():
+    anchor = datetime(2026, 7, 10, 9, 0, tzinfo=timezone.utc)
+
+    assert mapping.parse_rrule_text("FREQ=DAILY;UNTIL=20260710T090000", anchor=anchor)
+    assert mapping.parse_rrule_text("FREQ=DAILY;UNTIL=20260711", anchor=anchor)
 
 
 def test_recurrence_strips_rrule_prefix():
@@ -1717,6 +1781,140 @@ def test_exception_dates_is_anchored_to_the_tasks_own_zone():
     assert "EXDATE;TZID=America/New_York:20260722T090000" in ical
 
 
+def test_extract_exdates_reads_entries_without_a_list_of_values():
+    """Entries that are a bare value (or not a date at all) are still listed."""
+    bare = SimpleNamespace(dt=date(2026, 7, 22))
+    odd = SimpleNamespace(dt=None)
+
+    result = mapping._extract_exdates({"exdate": [bare, odd]})
+
+    assert result == ["2026-07-22", str(odd)]
+    assert mapping._extract_exdates({}) == []
+
+
+def test_exdate_component_values_reads_a_bare_value_and_skips_the_rest():
+    when = datetime(2026, 7, 22, 9, 0, tzinfo=timezone.utc)
+    component = {
+        "exdate": [SimpleNamespace(dt=when), SimpleNamespace(dt="junk"), SimpleNamespace()]
+    }
+
+    assert mapping._exdate_component_values(component) == [when]
+
+
+def _timed_series(rule: str = "FREQ=DAILY", extra: str = "") -> Todo:
+    return _todo_from_ics(
+        "BEGIN:VTODO\nUID:task-1\nSUMMARY:Trash\n"
+        f"DTSTART:20260720T090000\nRRULE:{rule}\n{extra}END:VTODO\n"
+    )
+
+
+def test_occurrence_index_of_a_component_without_a_start_is_unknown():
+    index = mapping._occurrence_index(_todo_from_ics("BEGIN:VTODO\nUID:t\nEND:VTODO\n"), until=None)
+
+    assert (index.by_key, index.by_day, index.known, index.complete) == ({}, {}, False, False)
+
+
+def test_an_rdate_that_repeats_a_rule_occurrence_is_indexed_once():
+    todo = _timed_series("FREQ=DAILY;COUNT=3", "RDATE:20260721T090000\n")
+
+    index = mapping._occurrence_index(todo, until=date(2026, 7, 30))
+
+    assert len(index.by_key) == 3
+    assert [len(v) for v in index.by_day.values()] == [1, 1, 1]
+
+
+def test_resolve_exdate_specs_reports_an_exact_time_that_is_not_an_occurrence():
+    todo = _timed_series()
+
+    result = mapping.resolve_exdate_specs(todo, ["2026-07-22T10:00:00"], noun="task")
+
+    assert result.values == []
+    assert result.skipped == [
+        ("2026-07-22T10:00:00", "names no occurrence of this task's recurrence")
+    ]
+
+
+def test_resolve_exdate_specs_says_when_a_rule_is_too_dense_to_name_a_day():
+    """A per-second rule is not scanned past the limit; the day cannot be judged."""
+    todo = _timed_series("FREQ=SECONDLY")
+
+    result = mapping.resolve_exdate_specs(todo, ["2026-07-25"], noun="task")
+
+    assert result.values == []
+    assert len(result.skipped) == 1
+    assert "too dense to expand" in result.skipped[0][1]
+
+
+def test_resolve_exdate_specs_says_when_there_is_no_recurrence_for_a_whole_day():
+    todo = _todo_from_ics("BEGIN:VTODO\nUID:t\nSUMMARY:T\nDTSTART:20260720T090000\nEND:VTODO\n")
+
+    result = mapping.resolve_exdate_specs(todo, ["2026-07-22"], noun="task")
+
+    assert result.skipped == [
+        (
+            "2026-07-22",
+            "this task has no recurrence to expand, so a whole-day exception names nothing",
+        )
+    ]
+
+
+def test_match_existing_exdates_counts_a_repeated_stored_exdate_once():
+    todo = _timed_series(extra="EXDATE:20260722T090000\nEXDATE:20260722T090000\n")
+
+    drop, skipped = mapping.match_existing_exdates(todo, ["2026-07-22"], noun="task")
+
+    assert len(drop) == 1
+    assert skipped == []
+
+
+def test_match_existing_exdates_reports_an_exact_time_it_never_stored():
+    todo = _timed_series(extra="EXDATE:20260722T090000\n")
+
+    drop, skipped = mapping.match_existing_exdates(todo, ["2026-07-23T09:00:00"], noun="task")
+
+    assert drop == set()
+    assert skipped == [("2026-07-23T09:00:00", "this task has no such exception date")]
+
+
+def test_a_relative_trigger_naming_an_unknown_anchor_is_still_listed():
+    """RELATED is closed to START/END, but an unknown value cannot place the
+    alarm at a different moment than the anchor the task really has."""
+    todo = _todo_from_ics(
+        "BEGIN:VTODO\nUID:t\nSUMMARY:T\nDUE:20260720T100000Z\n"
+        "BEGIN:VALARM\nACTION:DISPLAY\nDESCRIPTION:x\n"
+        "TRIGGER;RELATED=BOGUS:-PT30M\nEND:VALARM\nEND:VTODO\n"
+    )
+
+    assert mapping.parse_vtodo(todo)["reminders"] == ["-PT30M"]
+
+
+def test_foreign_subcomponents_are_neither_listed_as_alarms_nor_dropped_by_an_update():
+    todo = _todo_from_ics(
+        "BEGIN:VTODO\nUID:t\nSUMMARY:T\nDUE:20260720T100000Z\n"
+        "BEGIN:X-CUSTOM\nX-FOO:bar\nEND:X-CUSTOM\n"
+        "BEGIN:VALARM\nACTION:DISPLAY\nDESCRIPTION:x\nTRIGGER:-PT30M\nEND:VALARM\n"
+        "END:VTODO\n"
+    )
+    assert mapping.parse_vtodo(todo)["reminders"] == ["-PT30M"]
+
+    mapping.apply_task_fields(todo, TaskFields(reminders=["-PT1H"]))
+
+    assert [sub.name for sub in todo.subcomponents].count("X-CUSTOM") == 1
+    assert mapping.parse_vtodo(todo)["reminders"] == ["-PT1H"]
+
+
+@pytest.mark.parametrize(
+    "tzid",
+    [
+        "/vendor/Mars/Olympus/Mons",  # three trailing segments, none a zone
+        "/vendor/Nowhere",
+        "Not A Zone",
+    ],
+)
+def test_resolve_tzid_gives_up_on_a_name_that_is_no_zone(tzid):
+    assert mapping._resolve_tzid(tzid) is None
+
+
 # --- expanding recurring tasks into their occurrences (5.1) ---
 
 
@@ -1828,22 +2026,19 @@ def test_expansion_honours_until():
 
 
 def test_a_rule_dateutil_refuses_leaves_the_master_row_alone():
-    """A DATE-TIME UNTIL on an all-day series is invalid per RFC 5545 3.3.10 and
-    `dateutil` rejects it outright. "We cannot expand this" must degrade to
-    today's single master row, never to a wrong or empty answer."""
-    tasks = [
-        _recurring(
-            start_date="2026-09-01",
-            due_date="2026-09-01",
-            recurrence="FREQ=DAILY;UNTIL=20260903T000000Z",
-        )
-    ]
+    """A rule in another calendar system (RFC 7529) is one `dateutil` rejects
+    outright. "We cannot expand this" must degrade to today's single master
+    row, never to a wrong or empty answer."""
+    todo = _todo_from_ics(
+        "BEGIN:VTODO\nUID:task-1\nSUMMARY:S\nDTSTART;VALUE=DATE:20260901\n"
+        "DUE;VALUE=DATE:20260901\nRRULE:RSCALE=GREGORIAN;FREQ=DAILY;SKIP=FORWARD\nEND:VTODO\n"
+    )
 
-    result = mapping.filter_tasks(tasks, due_before="2027-12-31")
+    result = mapping.filter_tasks([mapping.parse_vtodo(todo)], due_before="2027-12-31")
 
     assert len(result) == 1
     assert result[0]["uid"] == "task-1"
-    assert result[0]["recurrence"] == "FREQ=DAILY;UNTIL=20260903T000000Z"
+    assert "FREQ=DAILY" in result[0]["recurrence"]
     assert result[0]["recurrence_id"] is None
 
 
@@ -2297,7 +2492,7 @@ def test_filter_tasks_non_positive_limit_still_raises_despite_the_falsy_rule():
         mapping.filter_tasks([], limit=0)
 
 
-# --- Cleanup filters (without_reminder / without_visibility / without_tags / uid_regex) ---
+# --- missing / completed_after ---
 
 
 def test_parse_vtodo_reads_class_as_visibility():
@@ -2323,7 +2518,7 @@ def test_filter_tasks_without_reminder_keeps_only_tasks_without_reminders():
         dict(_task("bare", "2026-07-01"), reminders=[]),
         dict(_task("reminded", "2026-07-02"), reminders=["-PT30M"]),
     ]
-    res = mapping.filter_tasks(tasks, without_reminder=True)
+    res = mapping.filter_tasks(tasks, missing=["reminders"])
     assert [t["uid"] for t in res] == ["bare"]
 
 
@@ -2332,7 +2527,7 @@ def test_filter_tasks_without_visibility_keeps_only_tasks_without_class():
         dict(_task("bare", "2026-07-01"), visibility=None),
         dict(_task("private", "2026-07-02"), visibility="private"),
     ]
-    res = mapping.filter_tasks(tasks, without_visibility=True)
+    res = mapping.filter_tasks(tasks, missing=["visibility"])
     assert [t["uid"] for t in res] == ["bare"]
 
 
@@ -2341,50 +2536,51 @@ def test_filter_tasks_without_tags_keeps_only_untagged_tasks():
         dict(_task("bare", "2026-07-01"), tags=[]),
         dict(_task("tagged", "2026-07-02"), tags=["Work"]),
     ]
-    res = mapping.filter_tasks(tasks, without_tags=True)
+    res = mapping.filter_tasks(tasks, missing=["tags"])
     assert [t["uid"] for t in res] == ["bare"]
 
 
-def test_filter_tasks_uid_regex_is_case_sensitive_search():
-    tasks = [
-        _task("5D3A2F00-90AB-4CDE-9AAF-000000000001", "2026-07-01"),
-        _task("5d3a2f00-90ab-4cde-9aaf-000000000002", "2026-07-02"),
-    ]
-    res = mapping.filter_tasks(tasks, uid_regex=r"^[A-F0-9-]+$")
-    assert [t["uid"] for t in res] == ["5D3A2F00-90AB-4CDE-9AAF-000000000001"]
+def test_filter_tasks_unknown_missing_entry_raises():
+    with pytest.raises(InvalidTaskDataError, match="Unknown missing entries: notes"):
+        mapping.filter_tasks([], missing=["tags", "notes"])
 
 
-def test_filter_tasks_uid_regex_empty_string_is_no_filter():
-    tasks = [_task("a", "2026-07-01"), _task("b", "2026-07-02")]
-    assert [t["uid"] for t in mapping.filter_tasks(tasks, uid_regex="")] == ["a", "b"]
-
-
-def test_filter_tasks_invalid_uid_regex_raises():
-    with pytest.raises(InvalidTaskDataError, match="uid_regex"):
-        mapping.filter_tasks([], uid_regex="[unclosed")
-
-
-def test_filter_tasks_uid_regex_matches_the_series_uid_not_expanded_occurrence_uids():
-    """The regex runs before recurrence expansion, so an anchored pattern that
-    the synthetic "<uid>#<occurrence>" uid could never satisfy still keeps
-    every expanded row of a matching series."""
-    todo = _new_todo("AB12-SERIES")
+def test_filter_tasks_missing_looks_at_the_series_before_expanding_it():
+    todo = _new_todo("series")
     todo.add("summary", "Week")
     todo.add("due", date(2026, 9, 1))
     todo.add("rrule", {"FREQ": ["DAILY"]})
 
     res = mapping.filter_tasks(
-        [mapping.parse_vtodo(todo)],
-        due_before="2026-09-02",
-        uid_regex=r"^[A-Z0-9-]+$",
+        [mapping.parse_vtodo(todo)], due_before="2026-09-02", missing=["tags"]
     )
-    assert [t["uid"] for t in res] == ["AB12-SERIES#2026-09-01", "AB12-SERIES#2026-09-02"]
+    assert [t["uid"] for t in res] == ["series#2026-09-01", "series#2026-09-02"]
+
+
+def test_filter_tasks_completed_after_keeps_only_tasks_completed_since_then():
+    tasks = [
+        dict(_task("before", None), completed_date="2026-07-01T23:59:00+02:00"),
+        dict(_task("on the day", None), completed_date="2026-07-02T00:00:00+02:00"),
+        dict(_task("open", None), completed_date=None),
+        dict(_task("no key", None)),
+    ]
+    res = mapping.filter_tasks(tasks, completed_after="2026-07-02")
+    assert [t["uid"] for t in res] == ["on the day"]
+
+
+def test_completed_series_is_not_expanded():
+    todo = _new_todo("series")
+    _apply(todo, title="W", start_date="2026-09-01", due_date="2026-09-01", recurrence="FREQ=DAILY")
+    mapping.mark_completed(todo)
+
+    res = mapping.filter_tasks([mapping.parse_vtodo(todo)], due_before="2026-09-05")
+    assert [t["uid"] for t in res] == ["series"]
 
 
 def test_filter_tasks_cleanup_filters_combined_shortlist_phone_created_tasks():
-    """The cleanup sweep these filters exist for: hand-created phone tasks carry
-    uppercase UUIDs and no reminders/visibility/tags."""
-    phone = dict(
+    """The cleanup sweep this filter exists for: tasks typed in on a phone have
+    none of the three."""
+    phone: dict[str, Any] = dict(
         _task("5D3A2F00-90AB-4CDE-9AAF-000000000001", "2026-07-01"),
         reminders=[],
         visibility=None,
@@ -2398,9 +2594,415 @@ def test_filter_tasks_cleanup_filters_combined_shortlist_phone_created_tasks():
     )
     res = mapping.filter_tasks(
         [phone, curated],
-        without_reminder=True,
-        without_visibility=True,
-        without_tags=True,
-        uid_regex=r"^[A-F0-9-]+$",
+        missing=["reminders", "visibility", "tags"],
     )
     assert [t["uid"] for t in res] == ["5D3A2F00-90AB-4CDE-9AAF-000000000001"]
+
+
+# --- add_tags / remove_tags ---
+
+
+def test_add_and_remove_tags_keep_the_rest():
+    todo = _new_todo()
+    _apply(todo, tags=["Home", "Urgent"])
+
+    _apply(todo, add_tags=["Garden", "home"], remove_tags=["URGENT", "unknown"])
+
+    assert mapping.parse_vtodo(todo)["tags"] == ["Home", "Garden"]
+
+
+def test_add_tags_applies_to_the_tags_set_in_the_same_call():
+    todo = _new_todo()
+    _apply(todo, tags=["Old"])
+
+    _apply(todo, clear=("tags",), add_tags=["New"])
+    assert mapping.parse_vtodo(todo)["tags"] == ["New"]
+    _apply(todo, tags=["A", "B"], remove_tags=["a"])
+    assert mapping.parse_vtodo(todo)["tags"] == ["B"]
+
+
+def test_removing_the_last_tag_removes_the_property():
+    todo = _new_todo()
+    _apply(todo, tags=["Only"])
+
+    _apply(todo, remove_tags=["only"])
+
+    assert "categories" not in todo
+
+
+# --- add_exception_dates on a task ---
+
+
+def test_task_exception_dates_can_be_added_and_removed_singly():
+    todo = _new_todo()
+    _apply(todo, title="Bins", start_date="2026-07-20", recurrence="FREQ=DAILY")
+
+    _apply(todo, add_exception_dates=["2026-07-22", "2026-07-21"])
+    assert mapping.parse_vtodo(todo)["exception_dates"] == ["2026-07-21", "2026-07-22"]
+    _apply(todo, remove_exception_dates=["2026-07-21"])
+    assert mapping.parse_vtodo(todo)["exception_dates"] == ["2026-07-22"]
+
+
+def test_exception_date_on_a_task_that_does_not_repeat_is_refused():
+    todo = _new_todo()
+    _apply(todo, title="Once", due_date="2026-07-20")
+
+    with pytest.raises(InvalidTaskDataError, match="This task does not repeat"):
+        _apply(todo, add_exception_dates=["2026-07-20"])
+
+
+# --- complete_todo: ordinary and repeating tasks ---
+
+
+def _series(**kwargs) -> Todo:
+    todo = _new_todo("series")
+    _apply(todo, title="Bins", **kwargs)
+    return todo
+
+
+def test_complete_todo_completes_an_ordinary_task():
+    todo = _new_todo()
+    _apply(todo, title="Once", due_date="2026-07-20")
+
+    assert mapping.complete_todo(todo) is None
+    parsed = mapping.parse_vtodo(todo)
+    assert (parsed["status"], parsed["progress_percent"]) == ("completed", 100)
+    assert parsed["completed_date"]
+
+
+def test_complete_todo_keeps_the_date_of_an_already_completed_task():
+    todo = _new_todo()
+    todo.add("status", "COMPLETED")
+    todo.add("completed", datetime(2020, 1, 1, tzinfo=timezone.utc))
+
+    mapping.complete_todo(todo)
+
+    assert mapping.parse_vtodo(todo)["completed_date"] == "2020-01-01T01:00:00+01:00"
+
+
+def test_complete_todo_moves_a_repeating_task_to_its_next_date():
+    todo = _series(
+        start_date="2026-07-20T09:00",
+        due_date="2026-07-20T17:00",
+        recurrence="FREQ=WEEKLY;BYDAY=MO",
+        reminders=["-PT1H"],
+        tags=["Home"],
+        parent_task="parent",
+        progress_percent=50,
+    )
+
+    finished = mapping.complete_todo(todo)
+
+    parsed = mapping.parse_vtodo(todo)
+    assert parsed["start_date"] == "2026-07-27T09:00:00+02:00"
+    assert parsed["due_date"] == "2026-07-27T17:00:00+02:00"
+    assert (parsed["status"], parsed["progress_percent"]) == ("open", 0)
+    assert parsed["recurrence"] == "FREQ=WEEKLY;BYDAY=MO"
+    assert parsed["reminders"] == ["-PT1H"]
+
+    done = mapping.parse_vtodo(finished)
+    assert (done["title"], done["status"], done["tags"]) == ("Bins", "completed", ["Home"])
+    assert done["due_date"] == "2026-07-20T17:00:00+02:00"
+    assert done["parent_uid"] == "parent"
+    # The finished date must not repeat or remind again.
+    assert (done["recurrence"], done["reminders"]) == (None, [])
+
+
+def _finished(todo: Todo) -> Todo:
+    """Complete one date of a series and return what is kept of it."""
+    finished = mapping.complete_todo(todo)
+    assert finished is not None
+    return finished
+
+
+def test_complete_todo_names_the_finished_date_the_same_way_every_time():
+    kwargs = {"start_date": "2026-07-20", "recurrence": "FREQ=DAILY"}
+    first, again = _series(**kwargs), _series(**kwargs)
+    uid = _finished(first)["uid"]
+
+    assert _finished(again)["uid"] == uid
+    assert _finished(again)["uid"] != uid  # the next date is another task
+    assert uid != "series"
+
+
+def test_complete_todo_passes_over_skipped_dates_and_counts_them():
+    todo = _series(
+        start_date="2026-07-20",
+        due_date="2026-07-21",
+        recurrence="FREQ=DAILY;COUNT=4",
+        exception_dates=["2026-07-21"],
+    )
+
+    mapping.complete_todo(todo)
+
+    parsed = mapping.parse_vtodo(todo)
+    assert (parsed["start_date"], parsed["due_date"]) == ("2026-07-22", "2026-07-23")
+    # 20 and 21 July are used up, so 22 and 23 July are left.
+    assert parsed["recurrence"] == "FREQ=DAILY;COUNT=2"
+
+
+@pytest.mark.parametrize("rule", ["FREQ=DAILY;COUNT=1", "FREQ=DAILY;UNTIL=20260720"])
+def test_complete_todo_ends_a_series_on_its_last_date(rule):
+    todo = _series(start_date="2026-07-20", recurrence=rule)
+
+    assert mapping.complete_todo(todo) is None
+    parsed = mapping.parse_vtodo(todo)
+    assert (parsed["status"], parsed["start_date"]) == ("completed", "2026-07-20")
+
+
+def test_complete_todo_keeps_the_time_of_day_across_a_clock_change():
+    todo = _series(
+        start_date="2027-03-27T09:00", due_date="2027-03-27T10:00", recurrence="FREQ=DAILY"
+    )
+
+    mapping.complete_todo(todo)
+
+    parsed = mapping.parse_vtodo(todo)
+    assert parsed["start_date"] == "2027-03-28T09:00:00+02:00"
+    assert parsed["due_date"] == "2027-03-28T10:00:00+02:00"
+
+
+@pytest.mark.parametrize(
+    ("start", "expected"),
+    [
+        ("DTSTART:20270327T080000Z", b"DTSTART:20270328T070000Z"),
+        ("DTSTART:20270327T090000", b"DTSTART:20270328T090000"),
+        ("DTSTART;TZID=America/New_York:20270327T090000", b"T090000"),
+    ],
+)
+def test_complete_todo_writes_the_next_date_in_the_form_it_had(start, expected):
+    """UTC, floating and a named zone each stay what another client made them.
+
+    The UTC series repeats by the server's zone, as list_tasks expands it, so
+    it keeps 09:00 in Berlin although the clock changes that night.
+    """
+    todo = _todo_from_ics(f"BEGIN:VTODO\nUID:x\nSUMMARY:S\n{start}\nRRULE:FREQ=DAILY\nEND:VTODO\n")
+
+    mapping.complete_todo(todo)
+
+    assert expected in todo.to_ical()
+
+
+def test_complete_todo_follows_a_due_date_if_there_is_no_start():
+    todo = _todo_from_ics(
+        "BEGIN:VTODO\nUID:x\nSUMMARY:S\nDUE;VALUE=DATE:20260720\nRRULE:FREQ=DAILY\nEND:VTODO\n"
+    )
+
+    assert mapping.complete_todo(todo) is not None
+    assert mapping.parse_vtodo(todo)["due_date"] == "2026-07-21"
+
+
+def test_complete_todo_completes_a_rule_without_any_date_for_good():
+    todo = _todo_from_ics("BEGIN:VTODO\nUID:x\nSUMMARY:S\nRRULE:FREQ=DAILY\nEND:VTODO\n")
+
+    assert mapping.occurrence_marker(todo) is None
+    assert mapping.complete_todo(todo) is None
+    assert mapping.parse_vtodo(todo)["status"] == "completed"
+
+
+def test_complete_todo_changes_nothing_if_the_rule_cannot_be_followed(monkeypatch):
+    todo = _series(start_date="2026-07-20", recurrence="FREQ=DAILY")
+    before = todo.to_ical()
+
+    def refuse(*args, **kwargs):
+        raise ValueError("no")
+
+    monkeypatch.setattr(mapping, "rrulestr", refuse)
+    with pytest.raises(InvalidTaskDataError, match="nothing was changed"):
+        mapping.complete_todo(todo)
+    assert todo.to_ical() == before
+
+
+# --- listing, skipping and completing agree on the dates of a series ---
+
+
+def _due_dates(todo: Todo, until: str) -> list[str]:
+    return [
+        t["due_date"] for t in mapping.filter_tasks([mapping.parse_vtodo(todo)], due_before=until)
+    ]
+
+
+@pytest.mark.parametrize("until", ["20270118", "20270118T235959", "20270118T080000Z"])
+def test_a_timed_series_with_any_form_of_until_can_be_listed_and_completed(until):
+    todo = _todo_from_ics(
+        "BEGIN:VTODO\nUID:x\nSUMMARY:S\nDTSTART;TZID=Europe/Berlin:20270104T090000\n"
+        f"DUE;TZID=Europe/Berlin:20270104T090000\nRRULE:FREQ=WEEKLY;UNTIL={until}\nEND:VTODO\n"
+    )
+
+    assert [due[:10] for due in _due_dates(todo, "2027-12-31")] == [
+        "2027-01-04",
+        "2027-01-11",
+        "2027-01-18",
+    ]
+    assert mapping.complete_todo(todo) is not None
+    assert mapping.complete_todo(todo) is not None
+    assert mapping.complete_todo(todo) is None  # the third date is the last one
+
+
+@pytest.mark.parametrize("until", ["20270106T000000Z", "20270106T225959Z", "20270106"])
+def test_an_all_day_series_with_any_form_of_until_includes_its_last_day(until):
+    todo = _todo_from_ics(
+        "BEGIN:VTODO\nUID:x\nSUMMARY:S\nDTSTART;VALUE=DATE:20270104\nDUE;VALUE=DATE:20270104\n"
+        f"RRULE:FREQ=DAILY;UNTIL={until}\nEND:VTODO\n"
+    )
+
+    assert _due_dates(todo, "2027-12-31") == ["2027-01-04", "2027-01-05", "2027-01-06"]
+
+
+def test_completing_a_series_whose_current_date_is_skipped_completes_the_next_one():
+    todo = _series(start_date="2027-01-04", due_date="2027-01-04", recurrence="FREQ=WEEKLY;COUNT=4")
+    _apply(todo, add_exception_dates=["2027-01-04"])
+    assert _due_dates(todo, "2027-01-12") == ["2027-01-11"]
+
+    finished = mapping.parse_vtodo(mapping.complete_todo(todo))
+
+    assert finished["due_date"] == "2027-01-11"
+    parsed = mapping.parse_vtodo(todo)
+    assert (parsed["due_date"], parsed["recurrence"]) == ("2027-01-18", "FREQ=WEEKLY;COUNT=2")
+
+
+def test_completing_a_series_with_only_skipped_dates_left_ends_it():
+    todo = _series(start_date="2027-01-04", recurrence="FREQ=DAILY;COUNT=2")
+    _apply(todo, add_exception_dates=["2027-01-04", "2027-01-05"])
+
+    assert mapping.complete_todo(todo) is None
+    assert mapping.parse_vtodo(todo)["status"] == "completed"
+
+
+def test_a_series_in_another_zone_is_listed_by_the_days_of_that_zone():
+    """20:00 on Wednesdays in New York is Thursday 02:00 in Berlin."""
+    todo = _series(
+        start_date="2027-03-10T20:00 America/New_York",
+        due_date="2027-03-10T20:00 America/New_York",
+        recurrence="FREQ=WEEKLY;BYDAY=WE",
+    )
+
+    rows = mapping.filter_tasks([mapping.parse_vtodo(todo)], due_before="2027-03-26")
+
+    # New York changes its clocks on 14 March, Berlin on 28 March.
+    assert [row["due_date"] for row in rows] == [
+        "2027-03-11T02:00:00+01:00",
+        "2027-03-18T01:00:00+01:00",
+        "2027-03-25T01:00:00+01:00",
+    ]
+    _apply(todo, add_exception_dates=[rows[1]["recurrence_id"]])
+    assert len(_due_dates(todo, "2027-03-26")) == 2
+
+
+def test_skipping_a_day_of_a_task_in_utc_skips_the_date_the_list_shows():
+    """Stored by an older version of this server, from a start with an offset."""
+    todo = _todo_from_ics(
+        "BEGIN:VTODO\nUID:x\nSUMMARY:S\nDTSTART:20270322T080000Z\nDUE:20270322T080000Z\n"
+        "RRULE:FREQ=WEEKLY\nEND:VTODO\n"
+    )
+
+    _apply(todo, add_exception_dates=["2027-03-29"])
+
+    assert _due_dates(todo, "2027-04-06") == [
+        "2027-03-22T09:00:00+01:00",
+        "2027-04-05T09:00:00+02:00",
+    ]
+    mapping.complete_todo(todo)
+    assert mapping.parse_vtodo(todo)["due_date"] == "2027-04-05T09:00:00+02:00"
+
+
+def test_the_time_a_task_is_due_does_not_depend_on_a_clock_change_before_it():
+    todo = _series(
+        start_date="2027-03-25T09:00", due_date="2027-03-29T10:00", recurrence="FREQ=WEEKLY"
+    )
+
+    listed = _due_dates(todo, "2027-04-06")
+    mapping.complete_todo(todo)
+
+    assert listed == ["2027-03-29T10:00:00+02:00", "2027-04-05T10:00:00+02:00"]
+    assert mapping.parse_vtodo(todo)["due_date"] == listed[1]
+
+
+def test_a_new_series_with_an_offset_is_stored_in_the_default_zone():
+    todo = _series(start_date="2027-03-22T09:00:00+01:00", recurrence="FREQ=WEEKLY")
+
+    assert b"DTSTART;TZID=Europe/Berlin:20270322T090000" in todo.to_ical()
+
+
+def test_a_finished_date_does_not_claim_the_subtasks_of_its_series():
+    todo = _series(start_date="2027-01-04", recurrence="FREQ=DAILY", parent_task="parent")
+    todo.add("related-to", "child", parameters={"RELTYPE": "CHILD"})
+
+    assert _finished(todo)["related-to"] == "parent"
+    assert todo.to_ical().count(b"RELATED-TO") == 2
+
+
+# --- reminders when a due date comes or goes ---
+
+
+def test_reminders_stay_replaceable_when_a_due_date_is_added_or_removed():
+    todo = _new_todo()
+    _apply(todo, title="T", start_date="2027-01-04T09:00", reminders=["-PT30M"])
+
+    _apply(todo, due_date="2027-01-04T17:00")
+    assert mapping.parse_vtodo(todo)["reminders"] == ["-PT30M"]
+    assert b"TRIGGER;RELATED=END:-PT30M" in todo.to_ical()
+
+    _apply(todo, reminders=["-PT10M"])
+    assert len(todo.walk("VALARM")) == 1
+
+    _apply(todo, clear=("due_date",))
+    assert mapping.parse_vtodo(todo)["reminders"] == ["-PT10M"]
+    assert b"TRIGGER;RELATED=START:-PT10M" in todo.to_ical()
+
+
+# --- separately stored occurrences ---
+
+
+def _with_override(extra: str) -> list[Any]:
+    text = (
+        "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//test//EN\n"
+        "BEGIN:VEVENT\nUID:x\nDTSTART;TZID=Europe/Berlin:20270104T090000\n"
+        "DTEND;TZID=Europe/Berlin:20270104T100000\nRRULE:FREQ=DAILY\nEND:VEVENT\n"
+        "BEGIN:VEVENT\nUID:x\nRECURRENCE-ID;TZID=Europe/Berlin:20270106T090000\n"
+        f"{extra}END:VEVENT\nEND:VCALENDAR\n"
+    )
+    return list(Calendar.from_ical(text).walk("VEVENT"))
+
+
+def _moved(components: list[Any], start: date | datetime) -> dict[str, Any]:
+    master, override = components
+    before = mapping.series_anchor(master)
+    mapping._set(master, "dtstart", start)
+    mapping.move_overrides(components, master, before)
+    names = ("recurrence-id", "dtstart", "dtend")
+    return {name: override[name].dt.isoformat() for name in names if name in override}
+
+
+def test_an_occurrence_with_its_own_title_moves_with_the_series():
+    components = _with_override(
+        "SUMMARY:Special\nDTSTART;TZID=Europe/Berlin:20270106T090000\n"
+        "DTEND;TZID=Europe/Berlin:20270106T093000\n"
+    )
+
+    assert _moved(components, datetime(2027, 1, 4, 11, tzinfo=ZoneInfo("Europe/Berlin"))) == {
+        "recurrence-id": "2027-01-06T11:00:00+01:00",
+        "dtstart": "2027-01-06T11:00:00+01:00",
+        "dtend": "2027-01-06T11:30:00+01:00",
+    }
+
+
+def test_an_occurrence_with_its_own_time_keeps_it():
+    components = _with_override(
+        "DTSTART;TZID=Europe/Berlin:20270106T150000\nDTEND;TZID=Europe/Berlin:20270106T160000\n"
+    )
+
+    assert _moved(components, datetime(2027, 1, 4, 11, tzinfo=ZoneInfo("Europe/Berlin"))) == {
+        "recurrence-id": "2027-01-06T11:00:00+01:00",
+        "dtstart": "2027-01-06T15:00:00+01:00",
+        "dtend": "2027-01-06T16:00:00+01:00",
+    }
+
+
+def test_an_occurrence_follows_a_series_that_becomes_all_day():
+    components = _with_override("DTSTART;TZID=Europe/Berlin:20270106T090000\n")
+
+    assert _moved(components, date(2027, 1, 4)) == {
+        "recurrence-id": "2027-01-06",
+        "dtstart": "2027-01-06",
+    }

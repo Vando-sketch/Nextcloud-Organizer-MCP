@@ -1,5 +1,5 @@
 # Vendored from https://github.com/crumrine/fastmcp-personal-auth
-# (commit as of 2026-07-08, file personal_auth.py), with five local security
+# (commit as of 2026-07-08, file personal_auth.py), with eight local
 # patches (see "LOCAL PATCHES" below) - otherwise unmodified.
 #
 # fastmcp-personal-auth is not published as an installable package - its own
@@ -8,8 +8,9 @@
 # reformatted so that future updates can be diffed against upstream.
 #
 # LOCAL PATCHES (patches 1-2 applied 2026-07-09, patches 3-5 applied
-# 2026-07-10), all confirmed by live reproduction against a running instance,
-# not just code review:
+# 2026-07-10, patch 6 applied 2026-10-13, patch 7 applied
+# 2026-12-30, patch 8 applied 2026-12-31), all confirmed by live reproduction
+# against a running instance, not just code review:
 #
 # 1. PersonalAuthProvider.authorize() had an "auto-approve for allowed
 #    redirect domains" fallback in its password check that unconditionally
@@ -112,6 +113,29 @@
 #        collect the auth router - OAuth discovery (/.well-known/*),
 #        /register (DCR) and /token are untouched.
 #
+# 6. The consent form posted to a hardcoded root-relative action="/consent".
+#    Behind a reverse proxy serving this server under a path prefix
+#    (PUBLIC_BASE_URL=https://cloud.example.com/organizer), GET /consent is
+#    reached at /organizer/consent - authorize() already builds that URL from
+#    base_url - but the form then submitted to https://cloud.example.com/consent,
+#    outside the prefix, where the proxy hands it to whatever else owns the
+#    domain (typically Nextcloud). The action is now base_url's path plus
+#    /consent, which is unchanged ("/consent") for a root deployment.
+#
+# 7. (2026-12-30) Renewed access tokens ignored `access_token_expiry_seconds`.
+#    `InMemoryOAuthProvider.exchange_refresh_token` hardcodes its own
+#    module-level DEFAULT_ACCESS_TOKEN_EXPIRY_SECONDS (1 hour), so the first
+#    login lasted the configured 30 days but every renewal only 1 hour.
+#    `exchange_refresh_token` now re-stamps the stored access token's
+#    `expires_at` and the response's `expires_in`, next to the refresh-token
+#    re-stamp from patch 4.
+#
+# 8. The state file was only read at startup. A token revoked with
+#    nextcloud-organizer-mcp-admin kept working until the next restart, and the
+#    next login or renewal wrote it back to the file. The file is now read again
+#    when something else has changed it, before a token is checked and before
+#    the state is changed.
+#
 # MIT License
 #
 # Copyright (c) 2026 Brian Crumrine
@@ -160,6 +184,7 @@ Usage:
     mcp.run(transport="streamable-http", host="0.0.0.0", port=8050)
 """
 
+import html
 import json
 import os
 import secrets
@@ -275,6 +300,7 @@ class PersonalAuthProvider(InMemoryOAuthProvider):
         # mkdir's mode= is masked by the umask and won't fix an already-existing
         # dir, so chmod explicitly too (LOCAL PATCH 3).
         os.chmod(self._state_dir, 0o700)
+        self._state_stamp: tuple[int, int] | None = None
         self._load_state()
 
     # --- State persistence ---
@@ -287,21 +313,43 @@ class PersonalAuthProvider(InMemoryOAuthProvider):
         if not f.exists():
             return
         try:
+            stamp = self._read_state_stamp()
             data = json.loads(f.read_text())
-            for k, v in data.get("clients", {}).items():
-                self.clients[k] = OAuthClientInformationFull(**v)
-            for k, v in data.get("access_tokens", {}).items():
-                self.access_tokens[k] = AccessToken(**v)
-            for k, v in data.get("refresh_tokens", {}).items():
-                self.refresh_tokens[k] = RefreshToken(**v)
+            # Replace instead of merge, so that a revoked token is gone (LOCAL
+            # PATCH 8). Assigned only once everything has been parsed.
+            clients = {
+                k: OAuthClientInformationFull(**v) for k, v in data.get("clients", {}).items()
+            }
+            access_tokens = {
+                k: AccessToken(**v) for k, v in data.get("access_tokens", {}).items()
+            }
+            refresh_tokens = {
+                k: RefreshToken(**v) for k, v in data.get("refresh_tokens", {}).items()
+            }
+            self.clients = clients
+            self.access_tokens = access_tokens
+            self.refresh_tokens = refresh_tokens
             self._access_to_refresh_map = data.get("a2r", {})
             self._refresh_to_access_map = data.get("r2a", {})
+            self._state_stamp = stamp
             logger.info(
                 f"Loaded OAuth state: {len(self.clients)} clients, "
                 f"{len(self.access_tokens)} access tokens"
             )
         except Exception as e:
             logger.warning(f"Failed to load OAuth state from {f}: {e}")
+
+    def _read_state_stamp(self) -> tuple[int, int] | None:
+        try:
+            stat = self._state_file().stat()
+        except OSError:
+            return None
+        return stat.st_mtime_ns, stat.st_size
+
+    def _reload_if_changed(self) -> None:
+        """Pick up a change by the admin CLI (LOCAL PATCH 8)."""
+        if self._read_state_stamp() != self._state_stamp:
+            self._load_state()
 
     def _save_state(self):
         def serialize(obj):
@@ -325,6 +373,7 @@ class PersonalAuthProvider(InMemoryOAuthProvider):
         fd = os.open(self._state_file(), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as f:
             f.write(json.dumps(data, indent=2))
+        self._state_stamp = self._read_state_stamp()
 
     # --- Authorization gate ---
 
@@ -341,6 +390,7 @@ class PersonalAuthProvider(InMemoryOAuthProvider):
             return False
 
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
+        self._reload_if_changed()
         await super().register_client(client_info)
         self._save_state()
 
@@ -380,6 +430,7 @@ class PersonalAuthProvider(InMemoryOAuthProvider):
     ) -> str:
         """Mint the authorization code via the upstream flow and return the
         client redirect URL (code + the client's own `state` echoed back)."""
+        self._reload_if_changed()
         result = await super().authorize(client, params)
         self._save_state()
         return result
@@ -419,6 +470,9 @@ class PersonalAuthProvider(InMemoryOAuthProvider):
         # (URL-safe base64 alphabet only) and `error` is one of our own static
         # strings. Nothing the user submitted is ever reflected back.
         error_html = f'<p class="error">{error}</p>' if error else ""
+        # LOCAL PATCH 6: keep the form inside a PUBLIC_BASE_URL path prefix.
+        # The prefix is operator config, not request data, but escape it anyway.
+        action = html.escape(f"{urlparse(str(self.base_url)).path.rstrip('/')}/consent", quote=True)
         return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -444,7 +498,7 @@ class PersonalAuthProvider(InMemoryOAuthProvider):
 <p>A client is requesting access to this MCP server. Enter the server
 password (<code>MCP_OAUTH_PASSWORD</code>) to approve it.</p>
 {error_html}
-<form method="POST" action="/consent">
+<form method="POST" action="{action}">
 <input type="hidden" name="pending" value="{pending_key}">
 <label for="password">Password</label>
 <input type="password" id="password" name="password"
@@ -577,6 +631,7 @@ password (<code>MCP_OAUTH_PASSWORD</code>) to approve it.</p>
             raise TokenError("invalid_grant", "Authorization code not found or already used.")
 
         del self.auth_codes[authorization_code.code]
+        self._reload_if_changed()
 
         access_token_value = f"pat_{secrets.token_hex(32)}"
         refresh_token_value = f"prt_{secrets.token_hex(32)}"
@@ -617,6 +672,14 @@ password (<code>MCP_OAUTH_PASSWORD</code>) to approve it.</p>
             scope=" ".join(authorization_code.scopes),
         )
 
+    async def load_access_token(self, token: str) -> AccessToken | None:
+        self._reload_if_changed()
+        return await super().load_access_token(token)
+
+    async def load_refresh_token(self, client, refresh_token: str) -> RefreshToken | None:
+        self._reload_if_changed()
+        return await super().load_refresh_token(client, refresh_token)
+
     async def exchange_refresh_token(self, client, refresh_token, scopes):
         # See LOCAL PATCH 4 above: the base implementation always mints the
         # *replacement* refresh token (rotation) with expires_at=None,
@@ -629,9 +692,16 @@ password (<code>MCP_OAUTH_PASSWORD</code>) to approve it.</p>
                 new_refresh_token.expires_at = int(
                     time.time() + self.refresh_token_expiry_seconds
                 )
+        # LOCAL PATCH 7: same for the replacement access token, which the base
+        # implementation always limits to 1 hour.
+        self.access_tokens[result.access_token].expires_at = int(
+            time.time() + self.access_token_expiry_seconds
+        )
+        result.expires_in = self.access_token_expiry_seconds
         self._save_state()
         return result
 
     async def revoke_token(self, token):
+        self._reload_if_changed()
         await super().revoke_token(token)
         self._save_state()

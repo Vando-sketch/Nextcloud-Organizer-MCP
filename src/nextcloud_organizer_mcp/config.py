@@ -4,14 +4,20 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
-# The exact placeholder shipped (commented out) in .env.example. If this literal
-# string ever ends up as the configured MCP_OAUTH_PASSWORD, someone copy-pasted
-# the example without generating a real secret - reject it unconditionally
+_TRANSPORTS = ("http", "stdio")
+
+_LEGACY_OAUTH_STATE_DIR = ".oauth-state"
+
+# The placeholder older versions of .env.example shipped (commented out). If this
+# literal string ever ends up as the configured MCP_OAUTH_PASSWORD, someone
+# copy-pasted the example without generating a real secret - reject it unconditionally
 # (independent of the public/local host gate below), so it can never
 # accidentally satisfy that gate simply by being non-empty. (D1)
 _PLACEHOLDER_OAUTH_PASSWORD = "change-me-to-a-long-random-password"
@@ -46,6 +52,7 @@ class Settings:
     # is derived when unset. Reuses caldav_username/caldav_password for Basic Auth -
     # same Nextcloud account, same app password.
     notes_base_url: str
+    # Empty on the stdio transport, which has no public URL. Required on http.
     public_base_url: str
     oauth_password: str | None
     oauth_state_dir: str
@@ -60,8 +67,22 @@ class Settings:
     # expires_at=None (never expire); see personal_auth.py LOCAL PATCH 4.
     oauth_refresh_token_expiry_seconds: int = 180 * 24 * 60 * 60
     default_timezone: str = "Europe/Berlin"
+    # "http" serves the OAuth-protected HTTP endpoint; "stdio" talks to a local
+    # client that started this process, with no auth, port, or OAuth state.
+    transport: Literal["http", "stdio"] = "http"
+    # Nextcloud Files folders the read-only file tools may see, as normalized
+    # absolute paths inside the user's files ("/Schule"). Empty disables the
+    # file tools entirely - they are not even registered.
+    files_allowed_paths: tuple[str, ...] = ()
+    # Address the tools build `nextcloud_link` from, so a client can link to an
+    # item in Nextcloud. None (the default) returns no links.
+    link_base_url: str | None = None
 
     def __post_init__(self) -> None:
+        if self.transport not in _TRANSPORTS:
+            raise ConfigError(
+                f"MCP_TRANSPORT must be one of {', '.join(_TRANSPORTS)}, got: {self.transport!r}"
+            )
         # Validated here rather than where a datetime is first parsed: an
         # unusable zone name must stop the server at startup, not surface as a
         # failing tool call hours later.
@@ -74,37 +95,17 @@ class Settings:
             ) from exc
         if self.oauth_password == _PLACEHOLDER_OAUTH_PASSWORD:
             raise ConfigError(
-                "MCP_OAUTH_PASSWORD is set to the placeholder value from "
+                "MCP_OAUTH_PASSWORD is set to the old placeholder value from "
                 "'.env.example' ('change-me-to-a-long-random-password') - generate a "
                 "real secret instead, e.g. with: "
                 'python3 -c "import secrets; print(secrets.token_urlsafe(24))". '
                 "See docs/deployment.md."
             )
 
-        # PersonalAuthProvider's /authorize has no login/consent step of its own -
-        # the redirect-domain allow-list alone does not stop a scripted client from
-        # registering itself and self-issuing a valid access token (it never needs
-        # to actually control the redirect domain, only claim one that's on the
-        # list). Once this server is reachable from anywhere but localhost - either
-        # because PUBLIC_BASE_URL says so, or because it's actually bound to a
-        # non-local address (MCP_HOST=0.0.0.0 with a stale localhost
-        # PUBLIC_BASE_URL is a common Docker mistake, D3) - the password is the
-        # only real gate, so it must be set. Enforced here (not just in from_env)
-        # so it holds regardless of how Settings is constructed.
-        public_base_is_local = is_local_hostname(urlparse(self.public_base_url).hostname)
-        # An empty bind host isn't a value we expect in practice, but there's no
-        # reason to treat it as a non-local bind - unlike PUBLIC_BASE_URL above,
-        # failing safe here would just demand a password nobody asked for. The
-        # dangerous cases (0.0.0.0, an explicit external interface) are still
-        # non-local and still caught.
-        bind_is_local = not self.host or self.host in _LOCAL_HOSTS
-        if not (public_base_is_local and bind_is_local) and not self.oauth_password:
-            raise ConfigError(
-                "MCP_OAUTH_PASSWORD is required when PUBLIC_BASE_URL is not localhost "
-                "or MCP_HOST is not a local bind address - without it, anyone who can "
-                "reach this server can self-issue a valid OAuth access token. See "
-                "docs/deployment.md."
-            )
+        # The OAuth gate below protects the HTTP endpoint. stdio has no endpoint:
+        # the client that started this process is the only caller.
+        if self.transport == "http":
+            self._require_oauth_gate()
 
         # A http:// URL sends the Nextcloud app password in cleartext Basic Auth
         # on every request. Require https:// unless the URL genuinely points at a
@@ -146,15 +147,50 @@ class Settings:
                 "testing."
             )
 
-    @classmethod
-    def from_env(cls) -> Settings:
-        """Build settings from environment variables, raising ConfigError if invalid."""
+    def _require_oauth_gate(self) -> None:
+        """Check the HTTP transport's public URL and OAuth password settings."""
+        if not self.public_base_url:
+            raise ConfigError("Missing required environment variable: PUBLIC_BASE_URL")
 
-        def require(name: str) -> str:
-            value = os.environ.get(name, "").strip()
-            if not value:
-                raise ConfigError(f"Missing required environment variable: {name}")
-            return value
+        # PersonalAuthProvider's /authorize has no login/consent step of its own -
+        # the redirect-domain allow-list alone does not stop a scripted client from
+        # registering itself and self-issuing a valid access token (it never needs
+        # to actually control the redirect domain, only claim one that's on the
+        # list). Once this server is reachable from anywhere but localhost - either
+        # because PUBLIC_BASE_URL says so, or because it's actually bound to a
+        # non-local address (MCP_HOST=0.0.0.0 with a stale localhost
+        # PUBLIC_BASE_URL is a common Docker mistake, D3) - the password is the
+        # only real gate, so it must be set. Enforced here (not just in from_env)
+        # so it holds regardless of how Settings is constructed.
+        public_base_is_local = is_local_hostname(urlparse(self.public_base_url).hostname)
+        # An empty bind host isn't a value we expect in practice, but there's no
+        # reason to treat it as a non-local bind - unlike PUBLIC_BASE_URL above,
+        # failing safe here would just demand a password nobody asked for. The
+        # dangerous cases (0.0.0.0, an explicit external interface) are still
+        # non-local and still caught.
+        bind_is_local = not self.host or self.host in _LOCAL_HOSTS
+        if not (public_base_is_local and bind_is_local) and not self.oauth_password:
+            raise ConfigError(
+                "MCP_OAUTH_PASSWORD is required when PUBLIC_BASE_URL is not localhost "
+                "or MCP_HOST is not a local bind address - without it, anyone who can "
+                "reach this server can self-issue a valid OAuth access token. See "
+                "docs/deployment.md."
+            )
+
+    @classmethod
+    def from_env(cls, transport: str | None = None) -> Settings:
+        """Build settings from environment variables, raising ConfigError if invalid.
+
+        `transport` is the one chosen on the command line; it wins over
+        MCP_TRANSPORT.
+        """
+        transport = transport or os.environ.get("MCP_TRANSPORT", "").strip().lower() or "http"
+        required = _require_env(
+            "NEXTCLOUD_BASE_URL",
+            "NEXTCLOUD_USERNAME",
+            "NEXTCLOUD_APP_PASSWORD",
+            *(["PUBLIC_BASE_URL"] if transport == "http" else []),
+        )
 
         port_raw = os.environ.get("MCP_PORT", "8000")
         try:
@@ -200,7 +236,11 @@ class Settings:
 
         default_timezone = default_timezone_from_env()
 
-        notes_base_url = require("NEXTCLOUD_BASE_URL")
+        files_allowed_paths = parse_files_allowed_paths(
+            os.environ.get("NEXTCLOUD_FILES_ALLOWED_PATHS", "")
+        )
+
+        notes_base_url = required["NEXTCLOUD_BASE_URL"]
         # A base URL is an origin plus an optional install subdirectory - never
         # a query or fragment. Both are plausible leftovers from copying the URL
         # out of a browser address bar, and appending the DAV path to one
@@ -223,12 +263,12 @@ class Settings:
 
         return cls(
             caldav_url=caldav_url,
-            caldav_username=require("NEXTCLOUD_USERNAME"),
-            caldav_password=require("NEXTCLOUD_APP_PASSWORD"),
+            caldav_username=required["NEXTCLOUD_USERNAME"],
+            caldav_password=required["NEXTCLOUD_APP_PASSWORD"],
             notes_base_url=notes_base_url,
-            public_base_url=require("PUBLIC_BASE_URL"),
+            public_base_url=required.get("PUBLIC_BASE_URL", ""),
             oauth_password=os.environ.get("MCP_OAUTH_PASSWORD", "").strip() or None,
-            oauth_state_dir=os.environ.get("MCP_OAUTH_STATE_DIR", ".oauth-state"),
+            oauth_state_dir=oauth_state_dir_from_env(),
             oauth_allowed_redirect_domains=oauth_allowed_redirect_domains,
             oauth_access_token_expiry_seconds=oauth_access_token_expiry_seconds,
             oauth_refresh_token_expiry_seconds=oauth_refresh_token_expiry_seconds,
@@ -237,7 +277,90 @@ class Settings:
             allow_insecure_http=allow_insecure_http,
             caldav_timeout_seconds=caldav_timeout_seconds,
             default_timezone=default_timezone,
+            transport=transport,  # type: ignore[arg-type]  # validated in __post_init__
+            files_allowed_paths=files_allowed_paths,
+            link_base_url=parse_links(os.environ.get("NEXTCLOUD_LINKS", ""), notes_base_url),
         )
+
+
+def oauth_state_dir_from_env() -> str:
+    """MCP_OAUTH_STATE_DIR, or a fixed directory in the user's home.
+
+    Before 1.0 the default was `.oauth-state` in the working directory, so
+    starting the server from another directory lost every login. An existing one
+    is still used, which keeps the logins of such a setup.
+    """
+    configured = os.environ.get("MCP_OAUTH_STATE_DIR", "").strip()
+    if configured:
+        return configured
+    if Path(_LEGACY_OAUTH_STATE_DIR).is_dir():
+        return _LEGACY_OAUTH_STATE_DIR
+    state_home = os.environ.get("XDG_STATE_HOME", "").strip()
+    base = Path(state_home) if state_home else Path.home() / ".local" / "state"
+    return str(base / "nextcloud-organizer-mcp")
+
+
+def _require_env(*names: str) -> dict[str, str]:
+    """The named variables, or one ConfigError listing every missing one."""
+    values = {name: os.environ.get(name, "").strip() for name in names}
+    missing = [name for name, value in values.items() if not value]
+    if missing:
+        plural = "s" if len(missing) > 1 else ""
+        message = f"Missing required environment variable{plural}: {', '.join(missing)}"
+        if "PUBLIC_BASE_URL" in missing:
+            message += (
+                ". For a client on this machine, run 'nextcloud-organizer-mcp stdio' "
+                "instead, which needs no PUBLIC_BASE_URL"
+            )
+        raise ConfigError(message)
+    return values
+
+
+def parse_links(raw: str, base_url: str) -> str | None:
+    """Parse NEXTCLOUD_LINKS into the address links start with, or None for no links.
+
+    "1" takes NEXTCLOUD_BASE_URL. An address of its own is for a server that
+    reaches Nextcloud under an internal name no browser can open.
+    """
+    value = raw.strip()
+    if value.lower() in ("", "0", "false", "no", "off"):
+        return None
+    if value.lower() in ("1", "true", "yes", "on"):
+        return base_url.rstrip("/")
+    parsed = urlparse(value)
+    if parsed.scheme in ("http", "https") and parsed.hostname and not parsed.query:
+        return value.rstrip("/")
+    raise ConfigError(
+        "NEXTCLOUD_LINKS must be 1 to link to NEXTCLOUD_BASE_URL, or the address a browser "
+        f"opens Nextcloud under, such as 'https://cloud.example.com', got: {raw!r}"
+    )
+
+
+def parse_files_allowed_paths(raw: str) -> tuple[str, ...]:
+    """Parse NEXTCLOUD_FILES_ALLOWED_PATHS into normalized folder paths.
+
+    A comma-separated list of folders inside the Nextcloud user's files, e.g.
+    "/Schule, /Ausbildung/Berichte". Each entry gets a leading slash and loses
+    any trailing one. A ".." segment is rejected outright rather than
+    normalized away: an allow-list entry that climbs out of where it appears
+    to point is a configuration mistake worth stopping the server for.
+    Duplicates are dropped, order is kept. "/" is accepted and means the
+    whole account.
+    """
+    paths: list[str] = []
+    for entry in raw.split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        segments = [seg for seg in entry.replace("\\", "/").split("/") if seg and seg != "."]
+        if ".." in segments:
+            raise ConfigError(
+                f"NEXTCLOUD_FILES_ALLOWED_PATHS entries must not contain '..': {entry!r}"
+            )
+        path = "/" + "/".join(segments)
+        if path not in paths:
+            paths.append(path)
+    return tuple(paths)
 
 
 def default_timezone_from_env() -> str:

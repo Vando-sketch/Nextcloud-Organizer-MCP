@@ -42,6 +42,17 @@ def _dt(prop: object) -> object:
     return prop.dt
 
 
+def _foreign_event(body: str) -> Event:
+    """An event as another client wrote it. A VTIMEZONE may come before `BEGIN:VEVENT`."""
+    if "BEGIN:VEVENT" not in body:
+        body = "BEGIN:VEVENT\n" + body
+    text = "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//test//EN\n" + body
+    text += "UID:event-1\nSUMMARY:S\nEND:VEVENT\nEND:VCALENDAR\n"
+    event = Calendar.from_ical(text.replace("\n", "\r\n")).walk("VEVENT")[0]
+    assert isinstance(event, Event)
+    return event
+
+
 def _apply(event, own_organizer=None, **kwargs) -> None:
     """Convenience wrapper: build an EventFields from kwargs and apply it."""
     event_mapping.apply_event_fields(event, EventFields(**kwargs), own_organizer=own_organizer)
@@ -209,7 +220,7 @@ def test_both_ends_share_one_anchor_on_a_utc_event():
     and nothing in the write path notices - finding 2.5 exactly.
     """
     event = _new_event()
-    _apply(event, title="Standup", start="2026-07-20T14:00:00Z", recurrence="FREQ=WEEKLY")
+    _apply(event, title="Standup", start="2026-07-20T14:00:00 UTC", recurrence="FREQ=WEEKLY")
 
     _apply(event, end="2026-07-20T17:00:00")  # 17:00 Berlin = 15:00 UTC
 
@@ -399,7 +410,7 @@ def test_exdate_on_a_utc_event_stays_utc_for_every_entry():
     _apply(
         event,
         title="Standup",
-        start="2026-07-20T07:00:00+00:00",
+        start="2026-07-20T07:00:00 UTC",
         recurrence="FREQ=WEEKLY",
         exception_dates=["2026-07-27T09:00:00", "2026-08-03T07:00:00Z"],
     )
@@ -593,19 +604,14 @@ def test_exdate_without_a_recurrence_is_not_second_guessed():
 def test_exdate_check_skips_a_rule_it_cannot_expand():
     """ "Could not check this" must never read as "this is wrong".
 
-    An all-day series carries a naive start, and a `UNTIL` in UTC next to it is
-    a combination the expander refuses. The exception date below names no
-    occurrence, but nothing here can show that, so it is written.
+    The rule counts in another calendar system (RFC 7529), which the expander
+    refuses. The exception date below names no occurrence, but nothing here can
+    show that, so it is written.
     """
-    event = _new_event()
-    _apply(
-        event,
-        title="Vacation",
-        start="2026-07-20",
-        end="2026-07-20",
-        recurrence="FREQ=WEEKLY;UNTIL=20260831T235959Z",
-        exception_dates=["2026-07-28"],
+    event = _foreign_event(
+        "DTSTART;VALUE=DATE:20260720\nRRULE:RSCALE=GREGORIAN;FREQ=WEEKLY;SKIP=FORWARD\n"
     )
+    _apply(event, exception_dates=["2026-07-28"])
     assert event_mapping.parse_vevent(event)["exception_dates"] == ["2026-07-28"]
 
 
@@ -1041,7 +1047,7 @@ def test_attendees_clear_and_set_conflict_rejected():
     [
         ("NEEDS-ACTION", "pending"),
         ("ACCEPTED", "accepted"),
-        ("DECLINED", "cancelled"),
+        ("DECLINED", "declined"),
         ("TENTATIVE", "tentative"),
         ("DELEGATED", "delegated"),
     ],
@@ -1081,7 +1087,7 @@ def test_role_unknown_value_passes_through_lowercased():
 
 def test_response_label_to_partstat_valid_values():
     assert event_mapping.response_label_to_partstat("accepted") == "ACCEPTED"
-    assert event_mapping.response_label_to_partstat("cancelled") == "DECLINED"
+    assert event_mapping.response_label_to_partstat("declined") == "DECLINED"
     assert event_mapping.response_label_to_partstat("tentative") == "TENTATIVE"
 
 
@@ -1113,7 +1119,7 @@ def test_apply_own_attendee_response_matches_case_insensitively_and_ignores_mail
 
     event_mapping.apply_own_attendee_response(event, ["me@example.com"], "DECLINED")
 
-    assert event_mapping.parse_vevent(event)["attendees"][0]["status"] == "cancelled"
+    assert event_mapping.parse_vevent(event)["attendees"][0]["status"] == "declined"
 
 
 def test_apply_own_attendee_response_writes_comment():
@@ -1151,6 +1157,57 @@ def test_parse_duration_instead_of_dtend():
     event.add("duration", timedelta(hours=2))
     parsed = event_mapping.parse_vevent(event)
     assert parsed["end"] == "2026-07-20T18:00:00+02:00"
+
+
+def test_parse_all_day_duration_instead_of_dtend():
+    """An all-day start plus a DURATION reads back as the inclusive last day."""
+    event = _event_from_ics(
+        "BEGIN:VEVENT\nUID:e\nDTSTART;VALUE=DATE:20260720\nDURATION:P2D\nEND:VEVENT\n"
+    )
+
+    parsed = event_mapping.parse_vevent(event)
+
+    assert (parsed["start"], parsed["end"], parsed["all_day"]) == ("2026-07-20", "2026-07-21", True)
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "offset_winter", "offset_summer"),
+    [
+        ("2026-01-20T14:00:00", "2026-01-20T15:00:00", "-05:00", None),
+        ("2026-07-20T14:00:00", "2026-07-20T15:00:00", None, "-04:00"),
+    ],
+)
+def test_naive_input_follows_a_non_default_zone_per_date(start, end, offset_winter, offset_summer):
+    mapping.set_default_timezone("America/New_York")
+    event = _new_event()
+    _apply(event, title="T", start=start, end=end)
+
+    parsed = event_mapping.parse_vevent(event)
+
+    offset = offset_winter or offset_summer
+    assert parsed["start"] == f"{start}{offset}"
+    assert parsed["end"] == f"{end}{offset}"
+
+
+def test_naive_input_inside_the_spring_forward_gap_is_written_as_a_real_time():
+    """02:30 on 2026-03-29 never happens in Berlin; it reads back as 03:30 CEST."""
+    event = _new_event()
+    _apply(event, title="T", start="2026-03-29T02:30:00", end="2026-03-29T03:30:00")
+
+    parsed = event_mapping.parse_vevent(event)
+
+    assert parsed["start"] == "2026-03-29T03:30:00+02:00"
+    assert parsed["end"] == "2026-03-29T03:30:00+02:00"
+
+
+def test_all_day_dates_stay_bare_in_every_default_zone():
+    mapping.set_default_timezone("Pacific/Kiritimati")  # UTC+14: the far end of the clock
+    event = _new_event()
+    _apply(event, title="T", start="2026-07-20", end="2026-07-21")
+
+    parsed = event_mapping.parse_vevent(event)
+
+    assert (parsed["start"], parsed["end"]) == ("2026-07-20", "2026-07-21")
 
 
 def test_parse_recurrence_id_as_recurrence_id():
@@ -1224,7 +1281,7 @@ def test_filter_events_without_reminder_keeps_only_events_without_reminders():
         dict(_event_dict(title="bare", start="2026-07-20"), reminders=[]),
         dict(_event_dict(title="reminded", start="2026-07-21"), reminders=["-PT30M"]),
     ]
-    res = event_mapping.filter_events(events, without_reminder=True)
+    res = event_mapping.filter_events(events, missing=["reminders"])
     assert [e["title"] for e in res] == ["bare"]
 
 
@@ -1233,7 +1290,7 @@ def test_filter_events_without_visibility_keeps_only_events_without_class():
         dict(_event_dict(title="bare", start="2026-07-20"), visibility=None),
         dict(_event_dict(title="private", start="2026-07-21"), visibility="private"),
     ]
-    res = event_mapping.filter_events(events, without_visibility=True)
+    res = event_mapping.filter_events(events, missing=["visibility"])
     assert [e["title"] for e in res] == ["bare"]
 
 
@@ -1242,36 +1299,37 @@ def test_filter_events_without_tags_keeps_only_untagged_events():
         _event_dict(title="bare", start="2026-07-20"),
         _event_dict(title="tagged", start="2026-07-21", tags=["Work"]),
     ]
-    res = event_mapping.filter_events(events, without_tags=True)
+    res = event_mapping.filter_events(events, missing=["tags"])
     assert [e["title"] for e in res] == ["bare"]
 
 
-def test_filter_events_uid_regex_is_case_sensitive_search():
-    events = [
-        dict(_event_dict(title="phone", start="2026-07-20"), uid="5D3A2F00-90AB-4CDE-9AAF-01"),
-        dict(_event_dict(title="server", start="2026-07-21"), uid="5d3a2f00-90ab-4cde-9aaf-02"),
-    ]
-    res = event_mapping.filter_events(events, uid_regex=r"^[A-F0-9-]+$")
-    assert [e["title"] for e in res] == ["phone"]
+def test_filter_events_unknown_missing_entry_raises():
+    with pytest.raises(InvalidEventDataError, match="Unknown missing entries: location"):
+        event_mapping.filter_events([], missing=["location"])
 
 
-def test_filter_events_uid_regex_empty_string_is_no_filter():
-    events = [
-        dict(_event_dict(title="a", start="2026-07-20"), uid="x"),
-        dict(_event_dict(title="b", start="2026-07-21"), uid="y"),
-    ]
-    assert [e["title"] for e in event_mapping.filter_events(events, uid_regex="")] == ["a", "b"]
+def test_filter_events_linked_task_keeps_only_events_linked_to_it():
+    linked = dict(
+        _event_dict(title="Block", start="2026-07-20"),
+        linked_tasks=[{"uid": "other", "relation": "sibling"}, {"uid": "t1", "relation": "x"}],
+    )
+    events = [linked, dict(_event_dict(title="Free", start="2026-07-21"), linked_tasks=[])]
+
+    assert event_mapping.filter_events(events, linked_task="t1") == [linked]
+    assert len(event_mapping.filter_events(events, linked_task="")) == 2
 
 
-def test_filter_events_invalid_uid_regex_raises():
-    with pytest.raises(InvalidEventDataError, match="uid_regex"):
-        event_mapping.filter_events([], uid_regex="[unclosed")
+def test_filter_events_finds_both_spellings_of_an_umlaut():
+    events = [_event_dict(title="Pru\u0308fung", start="2026-07-20", tags=["Pru\u0308fung"])]
+
+    assert event_mapping.filter_events(events, search_text="PR\u00dcFUNG") == events
+    assert event_mapping.filter_events(events, tag="pr\u00fcfung") == events
 
 
 def test_filter_events_cleanup_filters_combined_shortlist_phone_created_events():
-    """The cleanup sweep these filters exist for: hand-created phone events carry
-    uppercase UUIDs and no reminders/visibility/tags."""
-    phone = dict(
+    """The cleanup sweep this filter exists for: events typed in on a phone have
+    none of the three."""
+    phone: dict[str, Any] = dict(
         _event_dict(title="Dentist", start="2026-07-20"),
         uid="5D3A2F00-90AB-4CDE-9AAF-01",
         reminders=[],
@@ -1285,10 +1343,7 @@ def test_filter_events_cleanup_filters_combined_shortlist_phone_created_events()
     )
     res = event_mapping.filter_events(
         [phone, curated],
-        without_reminder=True,
-        without_visibility=True,
-        without_tags=True,
-        uid_regex=r"^[A-F0-9-]+$",
+        missing=["reminders", "visibility", "tags"],
     )
     assert [e["title"] for e in res] == ["Dentist"]
 
@@ -1344,6 +1399,64 @@ def test_events_in_window_keeps_what_it_cannot_judge():
         {"uid": "elsewhere", "start": "2026-09-01T09:00:00+02:00"},
     ]
     assert _in_day(events) == ["series", "no-start", "unparseable"]
+
+
+@pytest.mark.parametrize(
+    ("day", "hours"),
+    [
+        (date(2026, 3, 29), 23),  # spring forward: 02:00 -> 03:00
+        (date(2026, 10, 25), 25),  # fall back: 03:00 -> 02:00
+        (date(2026, 7, 20), 24),
+    ],
+)
+def test_local_day_window_is_the_real_length_of_a_dst_day(day, hours):
+    start, end = event_mapping.local_day_window(day)
+
+    # Compared as instants: two datetimes sharing one ZoneInfo would subtract
+    # as wall clocks and hide the missing or repeated hour.
+    assert end.astimezone(timezone.utc) - start.astimezone(timezone.utc) == timedelta(hours=hours)
+    assert (start.hour, start.minute, end.hour, end.minute) == (0, 0, 0, 0)
+
+
+def test_local_day_window_follows_a_non_default_zone():
+    mapping.set_default_timezone("America/New_York")
+
+    start, end = event_mapping.local_day_window(date(2026, 3, 8))  # NY spring forward
+
+    assert start.isoformat() == "2026-03-08T00:00:00-05:00"
+    assert end.isoformat() == "2026-03-09T00:00:00-04:00"
+
+
+def test_events_in_window_on_the_spring_forward_day():
+    """The day is 23 hours long; 23:30 local is still its own, midnight is not."""
+    events: list[dict[str, Any]] = [
+        {"uid": "first", "start": "2026-03-29T00:00:00+01:00", "end": None},
+        {"uid": "after-gap", "start": "2026-03-29T03:00:00+02:00", "end": None},
+        {"uid": "last", "start": "2026-03-29T23:30:00+02:00", "end": None},
+        {"uid": "next-day", "start": "2026-03-30T00:00:00+02:00", "end": None},
+        {"uid": "previous-day", "start": "2026-03-28T23:59:00+01:00", "end": None},
+    ]
+    assert _in_day(events, date(2026, 3, 29)) == ["first", "after-gap", "last"]
+
+
+def test_events_in_window_on_the_fall_back_day_counts_both_repeated_hours():
+    events: list[dict[str, Any]] = [
+        {"uid": "first-2am", "start": "2026-10-25T02:30:00+02:00", "end": None},
+        {"uid": "second-2am", "start": "2026-10-25T02:30:00+01:00", "end": None},
+        {"uid": "last", "start": "2026-10-25T23:59:00+01:00", "end": None},
+        {"uid": "next-day", "start": "2026-10-26T00:00:00+01:00", "end": None},
+    ]
+    assert _in_day(events, date(2026, 10, 25)) == ["first-2am", "second-2am", "last"]
+
+
+def test_events_in_window_reads_an_all_day_event_in_the_default_zone_not_utc():
+    """A day window in New York must not see Berlin's idea of the same date."""
+    mapping.set_default_timezone("America/New_York")
+    events = [{"uid": "day", "start": "2026-07-20", "end": "2026-07-20"}]
+
+    assert _in_day(events, date(2026, 7, 20)) == ["day"]
+    assert _in_day(events, date(2026, 7, 19)) == []
+    assert _in_day(events, date(2026, 7, 21)) == []
 
 
 # --- free-busy: event_busy_interval ---
@@ -1404,7 +1517,10 @@ def test_event_busy_interval_opaque_is_busy():
     event = _new_event()
     _apply(event, title="T", start="2026-07-20T14:00:00")
     event.add("transp", "OPAQUE")
-    assert event_mapping.event_busy_interval(event) is not None
+    assert event_mapping.event_busy_interval(event) == (
+        datetime(2026, 7, 20, 12, 0, tzinfo=timezone.utc),
+        datetime(2026, 7, 20, 12, 0, tzinfo=timezone.utc),
+    )
 
 
 def test_event_busy_interval_no_dtstart_is_none():
@@ -1431,6 +1547,46 @@ def test_event_busy_interval_without_end_is_zero_length():
         datetime(2026, 7, 20, 14, 0, tzinfo=timezone.utc),
         datetime(2026, 7, 20, 14, 0, tzinfo=timezone.utc),
     )
+
+
+def test_event_busy_interval_of_a_timed_event_across_the_spring_forward_gap():
+    """01:00 -> 04:00 local on the 29th of March is two real hours, not three."""
+    event = _new_event()
+    _apply(event, title="T", start="2026-03-29T01:00:00", end="2026-03-29T04:00:00")
+
+    interval = event_mapping.event_busy_interval(event)
+
+    assert interval is not None
+    start, end = (value.astimezone(timezone.utc) for value in interval)
+    assert start == datetime(2026, 3, 29, 0, 0, tzinfo=timezone.utc)
+    assert end - start == timedelta(hours=2)
+
+
+@pytest.mark.parametrize(
+    ("day", "hours"),
+    [(date(2026, 3, 29), 23), (date(2026, 10, 25), 25)],
+)
+def test_event_busy_interval_of_an_all_day_event_on_a_dst_day(day, hours):
+    """The whole local day is busy, however many hours the transition made it."""
+    event = _new_event()
+    _apply(event, title="T", start=day.isoformat(), end=day.isoformat())
+
+    interval = event_mapping.event_busy_interval(event)
+
+    assert interval is not None
+    start, end = interval
+    assert start == event_mapping.local_midnight(day)
+    assert end.astimezone(timezone.utc) - start.astimezone(timezone.utc) == timedelta(hours=hours)
+
+
+def test_event_busy_interval_ignores_an_end_before_the_start():
+    """A foreign client's DTEND before DTSTART collapses to zero length, not negative."""
+    event = _event_from_ics(
+        "BEGIN:VEVENT\nUID:e\nDTSTART:20260720T140000Z\nDTEND:20260720T130000Z\nEND:VEVENT\n"
+    )
+    instant = datetime(2026, 7, 20, 14, 0, tzinfo=timezone.utc)
+
+    assert event_mapping.event_busy_interval(event) == (instant, instant)
 
 
 # --- free-busy: merge_busy_intervals ---
@@ -1523,9 +1679,9 @@ def test_extract_freebusy_periods_excludes_free():
         "FREE",
     )
 
-    periods = event_mapping.extract_freebusy_periods(vfb)
-    assert len(periods) == 1
-    assert periods[0][0] == busy_start
+    assert event_mapping.extract_freebusy_periods(vfb) == [
+        (busy_start, datetime(2026, 7, 20, 10, 0, tzinfo=timezone.utc))
+    ]
 
 
 def test_extract_freebusy_periods_includes_busy_tentative_and_unavailable():
@@ -1543,7 +1699,16 @@ def test_extract_freebusy_periods_includes_busy_tentative_and_unavailable():
         "BUSY-UNAVAILABLE",
     )
 
-    assert len(event_mapping.extract_freebusy_periods(vfb)) == 2
+    assert event_mapping.extract_freebusy_periods(vfb) == [
+        (
+            datetime(2026, 7, 20, 9, 0, tzinfo=timezone.utc),
+            datetime(2026, 7, 20, 10, 0, tzinfo=timezone.utc),
+        ),
+        (
+            datetime(2026, 7, 20, 11, 0, tzinfo=timezone.utc),
+            datetime(2026, 7, 20, 12, 0, tzinfo=timezone.utc),
+        ),
+    ]
 
 
 def test_extract_freebusy_periods_reads_a_value_without_z_as_utc():
@@ -1574,12 +1739,12 @@ def test_extract_freebusy_periods_no_freebusy_property_is_empty():
     assert event_mapping.extract_freebusy_periods(vfb) == []
 
 
-# --- apply_exdate_changes: additive/subtractive EXDATE edits ------------------
+# --- add_exception_dates / remove_exception_dates -----------------------------
 #
 # The counterpart of the `exception_dates` tests above, which cover the
 # replacing path. What matters here is that an existing set survives, that a
-# whole day resolves against the series' own start time, and that a spec
-# naming nothing is reported instead of raised.
+# whole day resolves against the series' own start time, and that an event on
+# which none of the dates fits is reported.
 
 
 def _recurring(start: str = "2026-07-20T09:00:00", rule: str = "FREQ=WEEKLY;BYDAY=MO") -> Event:
@@ -1588,17 +1753,17 @@ def _recurring(start: str = "2026-07-20T09:00:00", rule: str = "FREQ=WEEKLY;BYDA
     return event
 
 
+def _exdates(event: Event) -> list[str]:
+    return event_mapping.parse_vevent(event)["exception_dates"]
+
+
 def test_exdate_add_keeps_the_existing_entries():
     event = _recurring()
     _apply(event, exception_dates=["2026-07-27T09:00:00"])
 
-    report = event_mapping.apply_exdate_changes(event, add=["2026-08-03T09:00:00"])
+    _apply(event, add_exception_dates=["2026-08-03T09:00:00"])
 
-    assert report["added"] == 1
-    assert report["removed"] == 0
-    assert report["total"] == 2
-    assert report["skipped"] == []
-    assert event_mapping.parse_vevent(event)["exception_dates"] == [
+    assert _exdates(event) == [
         "2026-07-27T09:00:00+02:00",
         "2026-08-03T09:00:00+02:00",
     ]
@@ -1609,10 +1774,9 @@ def test_exdate_add_accepts_a_whole_day_for_a_timed_series():
     # that this particular series starts at 09:00.
     event = _recurring()
 
-    report = event_mapping.apply_exdate_changes(event, add=["2026-07-27"])
+    _apply(event, add_exception_dates=["2026-07-27"])
 
-    assert report["added"] == 1
-    assert event_mapping.parse_vevent(event)["exception_dates"] == ["2026-07-27T09:00:00+02:00"]
+    assert _exdates(event) == ["2026-07-27T09:00:00+02:00"]
 
 
 def test_exdate_add_of_a_whole_day_cancels_every_occurrence_on_it():
@@ -1624,67 +1788,57 @@ def test_exdate_add_of_a_whole_day_cancels_every_occurrence_on_it():
         recurrence="FREQ=HOURLY;INTERVAL=4;BYHOUR=9,13",
     )
 
-    report = event_mapping.apply_exdate_changes(event, add=["2026-07-21"])
+    _apply(event, add_exception_dates=["2026-07-21"])
 
-    assert report["added"] == 2
-    assert event_mapping.parse_vevent(event)["exception_dates"] == [
+    assert _exdates(event) == [
         "2026-07-21T09:00:00+02:00",
         "2026-07-21T13:00:00+02:00",
     ]
 
 
-def test_exdate_add_reports_a_day_the_series_does_not_run_on():
+def test_exdate_add_passes_over_a_day_the_series_does_not_run_on():
     event = _recurring()  # Mondays only
 
-    report = event_mapping.apply_exdate_changes(event, add=["2026-07-22", "2026-07-27"])
+    _apply(event, add_exception_dates=["2026-07-22", "2026-07-27"])
 
-    assert report["added"] == 1
-    assert [entry["value"] for entry in report["skipped"]] == ["2026-07-22"]
-    assert "no occurrence on that day" in report["skipped"][0]["reason"]
-    assert event_mapping.parse_vevent(event)["exception_dates"] == ["2026-07-27T09:00:00+02:00"]
+    assert _exdates(event) == ["2026-07-27T09:00:00+02:00"]
 
 
-def test_exdate_add_can_refuse_to_skip_instead():
+def test_exdate_add_fails_if_none_of_the_days_fits():
     event = _recurring()
 
-    with pytest.raises(InvalidEventDataError, match="2026-07-22"):
-        event_mapping.apply_exdate_changes(event, add=["2026-07-22"], ignore_non_occurrences=False)
-    # Nothing was written, not even the entries that did resolve.
-    assert event_mapping.parse_vevent(event)["exception_dates"] == []
+    with pytest.raises(
+        InvalidEventDataError, match="'2026-07-22': this event has no occurrence on"
+    ):
+        _apply(event, add_exception_dates=["2026-07-22"])
+    assert _exdates(event) == []
 
 
 def test_exdate_add_is_idempotent():
     event = _recurring()
-    event_mapping.apply_exdate_changes(event, add=["2026-07-27"])
+    _apply(event, add_exception_dates=["2026-07-27"])
 
-    report = event_mapping.apply_exdate_changes(event, add=["2026-07-27T09:00:00"])
+    _apply(event, add_exception_dates=["2026-07-27T09:00:00"])
 
-    assert report["added"] == 0
-    assert report["total"] == 1
-    assert event_mapping.parse_vevent(event)["exception_dates"] == ["2026-07-27T09:00:00+02:00"]
+    assert _exdates(event) == ["2026-07-27T09:00:00+02:00"]
 
 
 def test_exdate_remove_drops_only_what_it_names():
     event = _recurring()
     _apply(event, exception_dates=["2026-07-27T09:00:00", "2026-08-03T09:00:00"])
 
-    report = event_mapping.apply_exdate_changes(event, remove=["2026-07-27"])
+    _apply(event, remove_exception_dates=["2026-07-27"])
 
-    assert report["removed"] == 1
-    assert report["total"] == 1
-    assert event_mapping.parse_vevent(event)["exception_dates"] == ["2026-08-03T09:00:00+02:00"]
+    assert _exdates(event) == ["2026-08-03T09:00:00+02:00"]
 
 
 def test_exdate_remove_reports_one_the_event_never_had():
     event = _recurring()
     _apply(event, exception_dates=["2026-07-27T09:00:00"])
 
-    report = event_mapping.apply_exdate_changes(event, remove=["2026-08-03"])
-
-    assert report["removed"] == 0
-    assert report["skipped"] == [
-        {"value": "2026-08-03", "reason": "this event has no exception date on that day"}
-    ]
+    with pytest.raises(InvalidEventDataError, match="has no exception date on that day"):
+        _apply(event, remove_exception_dates=["2026-08-03"])
+    assert _exdates(event) == ["2026-07-27T09:00:00+02:00"]
 
 
 def test_exdate_remove_works_on_a_leftover_of_a_moved_series():
@@ -1694,40 +1848,35 @@ def test_exdate_remove_works_on_a_leftover_of_a_moved_series():
     _apply(event, exception_dates=["2026-07-27T09:00:00"])
     _apply(event, recurrence="FREQ=WEEKLY;BYDAY=TU")
 
-    report = event_mapping.apply_exdate_changes(event, remove=["2026-07-27T09:00:00"])
+    _apply(event, remove_exception_dates=["2026-07-27T09:00:00"])
 
-    assert report["removed"] == 1
-    assert event_mapping.parse_vevent(event)["exception_dates"] == []
+    assert _exdates(event) == []
 
 
 def test_exdate_remove_is_applied_before_add():
     event = _recurring()
     _apply(event, exception_dates=["2026-07-27T09:00:00"])
 
-    report = event_mapping.apply_exdate_changes(event, add=["2026-07-27"], remove=["2026-07-27"])
+    _apply(event, add_exception_dates=["2026-07-27"], remove_exception_dates=["2026-07-27"])
 
-    assert (report["added"], report["removed"], report["total"]) == (1, 1, 1)
-    assert event_mapping.parse_vevent(event)["exception_dates"] == ["2026-07-27T09:00:00+02:00"]
+    assert _exdates(event) == ["2026-07-27T09:00:00+02:00"]
 
 
 def test_exdate_add_on_an_all_day_series_takes_days():
     event = _new_event()
     _apply(event, title="Vacation day", start="2026-07-20", recurrence="FREQ=WEEKLY;BYDAY=MO")
 
-    report = event_mapping.apply_exdate_changes(event, add=["2026-07-27"])
+    _apply(event, add_exception_dates=["2026-07-27"])
 
-    assert report["added"] == 1
-    assert event_mapping.parse_vevent(event)["exception_dates"] == ["2026-07-27"]
+    assert _exdates(event) == ["2026-07-27"]
 
 
 def test_exdate_add_of_a_datetime_to_an_all_day_series_is_reported():
     event = _new_event()
     _apply(event, title="Vacation day", start="2026-07-20", recurrence="FREQ=WEEKLY;BYDAY=MO")
 
-    report = event_mapping.apply_exdate_changes(event, add=["2026-07-27T09:00:00"])
-
-    assert report["added"] == 0
-    assert "all-day" in report["skipped"][0]["reason"]
+    with pytest.raises(InvalidEventDataError, match="all-day"):
+        _apply(event, add_exception_dates=["2026-07-27T09:00:00"])
 
 
 def test_exdate_add_keeps_one_property_and_one_zone():
@@ -1742,7 +1891,7 @@ def test_exdate_add_keeps_one_property_and_one_zone():
         exception_dates=["2026-07-27T09:00:00"],
     )
 
-    event_mapping.apply_exdate_changes(event, add=["2026-08-03T07:00:00+00:00"])
+    _apply(event, add_exception_dates=["2026-08-03T07:00:00+00:00"])
 
     lines = event.to_ical().decode().splitlines()
     exdate_lines = [line for line in lines if line.startswith("EXDATE")]
@@ -1750,36 +1899,23 @@ def test_exdate_add_keeps_one_property_and_one_zone():
     assert exdate_lines[0] == "EXDATE;TZID=Europe/Berlin:20260727T090000,20260803T090000"
 
 
-def test_exdate_add_on_a_series_with_no_recurrence_keeps_an_exact_datetime():
-    # No rule to expand, so nothing can be proven either way - an exact
-    # datetime is taken at face value, as the replacing path also does.
+@pytest.mark.parametrize("value", ["2026-07-20", "2026-07-20T09:00:00"])
+def test_exdate_add_to_an_event_that_does_not_repeat_is_refused(value):
     event = _new_event()
     _apply(event, title="Single_event", start="2026-07-20T09:00:00")
 
-    report = event_mapping.apply_exdate_changes(event, add=["2026-07-27T09:00:00"])
-
-    assert report["added"] == 1
-    assert event_mapping.parse_vevent(event)["exception_dates"] == ["2026-07-27T09:00:00+02:00"]
-
-
-def test_exdate_add_of_a_whole_day_needs_a_recurrence_to_expand():
-    event = _new_event()
-    _apply(event, title="Single_event", start="2026-07-20T09:00:00")
-
-    report = event_mapping.apply_exdate_changes(event, add=["2026-07-27"])
-
-    assert report["added"] == 0
-    assert "no recurrence to expand" in report["skipped"][0]["reason"]
+    with pytest.raises(InvalidEventDataError, match="This event does not repeat"):
+        _apply(event, add_exception_dates=[value])
+    assert _exdates(event) == []
 
 
 def test_exdate_add_counts_an_rdate_as_an_occurrence():
     event = _recurring()
     event.add("rdate", datetime(2026, 7, 22, 9, 0, tzinfo=ZoneInfo("Europe/Berlin")))
 
-    report = event_mapping.apply_exdate_changes(event, add=["2026-07-22"])
+    _apply(event, add_exception_dates=["2026-07-22"])
 
-    assert report["added"] == 1
-    assert event_mapping.parse_vevent(event)["exception_dates"] == ["2026-07-22T09:00:00+02:00"]
+    assert _exdates(event) == ["2026-07-22T09:00:00+02:00"]
 
 
 def test_exdate_add_across_a_dst_boundary_matches_the_local_time():
@@ -1787,17 +1923,16 @@ def test_exdate_add_across_a_dst_boundary_matches_the_local_time():
     # is an hour off in UTC terms, and naming its day still has to find it.
     event = _recurring(start="2026-07-20T09:00:00 Europe/Berlin")
 
-    report = event_mapping.apply_exdate_changes(event, add=["2026-11-02"])
+    _apply(event, add_exception_dates=["2026-11-02"])
 
-    assert report["added"] == 1
-    assert event_mapping.parse_vevent(event)["exception_dates"] == ["2026-11-02T09:00:00+01:00"]
+    assert _exdates(event) == ["2026-11-02T09:00:00+01:00"]
 
 
 def test_exdate_garbage_still_raises():
     event = _recurring()
 
     with pytest.raises(InvalidEventDataError):
-        event_mapping.apply_exdate_changes(event, add=["not a date"])
+        _apply(event, add_exception_dates=["not a date"])
 
 
 def test_exdate_add_reads_a_foreign_floating_exdate_in_the_default_zone():
@@ -1819,7 +1954,7 @@ def test_exdate_add_reads_a_foreign_floating_exdate_in_the_default_zone():
         "END:VEVENT\n"
     )
 
-    event_mapping.apply_exdate_changes(event, add=["2026-08-03T09:00:00 Europe/Berlin"])
+    _apply(event, add_exception_dates=["2026-08-03T09:00:00 Europe/Berlin"])
 
     # 09:00 New York is 15:00 Berlin: the stored exception keeps that instant
     # when it is rewritten in the event's own zone alongside the new one.
@@ -1835,10 +1970,9 @@ def test_exdate_remove_works_on_an_event_without_a_start():
     event = _new_event()
     event.add("exdate", datetime(2026, 7, 27, 9, 0, tzinfo=timezone.utc))
 
-    report = event_mapping.apply_exdate_changes(event, remove=["2026-07-27T09:00:00Z"])
+    _apply(event, remove_exception_dates=["2026-07-27T09:00:00Z"])
 
-    assert report["removed"] == 1
-    assert event_mapping.parse_vevent(event)["exception_dates"] == []
+    assert _exdates(event) == []
 
 
 def _floating_series() -> Event:
@@ -1865,24 +1999,23 @@ def test_exception_dates_still_accepts_an_occurrence_of_a_floating_series():
 
     _apply(event, exception_dates=["2026-07-27T01:00:00"])
 
-    assert event_mapping.parse_vevent(event)["exception_dates"] == ["2026-07-27T01:00:00+02:00"]
+    assert _exdates(event) == ["2026-07-27T01:00:00+02:00"]
 
 
 def test_exdate_add_of_a_whole_day_finds_a_floating_small_hours_occurrence():
     event = _floating_series()
 
-    report = event_mapping.apply_exdate_changes(event, add=["2026-07-27"])
+    _apply(event, add_exception_dates=["2026-07-27"])
 
-    assert report["added"] == 1
-    assert event_mapping.parse_vevent(event)["exception_dates"] == ["2026-07-27T01:00:00+02:00"]
+    assert _exdates(event) == ["2026-07-27T01:00:00+02:00"]
 
 
 def test_exdate_add_of_an_exact_occurrence_of_a_floating_series():
     event = _floating_series()
 
-    report = event_mapping.apply_exdate_changes(event, add=["2026-07-27T01:00:00"])
+    _apply(event, add_exception_dates=["2026-07-27T01:00:00"])
 
-    assert (report["added"], report["skipped"]) == (1, [])
+    assert _exdates(event) == ["2026-07-27T01:00:00+02:00"]
 
 
 def test_exdate_add_to_a_mixed_stored_set_is_reported_not_crashed():
@@ -1901,199 +2034,152 @@ def test_exdate_add_to_a_mixed_stored_set_is_reported_not_crashed():
         "END:VEVENT\n"
     )
 
-    with pytest.raises(InvalidEventDataError, match="mix date-only and datetime"):
-        event_mapping.apply_exdate_changes(event, add=["2026-08-10"])
+    with pytest.raises(InvalidEventDataError, match="mix dates and times"):
+        _apply(event, add_exception_dates=["2026-08-10"])
 
 
-# --- Birthday convention (birthday_fields) ---
+def test_clearing_the_recurrence_drops_the_exception_dates_too():
+    event = _recurring()
+    _apply(event, add_exception_dates=["2026-07-27"])
+
+    _apply(event, clear=("recurrence",))
+
+    assert "rrule" not in event
+    assert "exdate" not in event
 
 
-def test_resolve_birthday_calendar_defaults_to_english_on_a_fresh_account():
-    assert event_mapping.resolve_birthday_calendar([]) == "Birthdays"
-    assert event_mapping.resolve_birthday_calendar(["Work", "Personal"]) == "Birthdays"
+def test_an_all_day_event_without_an_end_is_busy_for_that_day():
+    event = _new_event()
+    event.add("dtstart", date(2026, 7, 20))
+
+    interval = event_mapping.event_busy_interval(event)
+
+    assert interval is not None
+    start, end = interval
+    assert end - start == timedelta(days=1)
 
 
-def test_resolve_birthday_calendar_keeps_using_an_existing_legacy_calendar():
-    """A server set up before the rename already files birthdays in "Birthdays"."""
-    assert event_mapping.resolve_birthday_calendar(["Work", "Birthdays"]) == "Birthdays"
+# --- a series that moves takes its skipped dates along ---
 
 
-def test_resolve_birthday_calendar_prefers_english_when_both_exist():
-    assert event_mapping.resolve_birthday_calendar(["Birthdays", "Birthdays"]) == "Birthdays"
+@pytest.mark.parametrize(
+    ("series", "skipped", "change", "expected"),
+    [
+        # Another time on the same days.
+        ("2027-01-04T09:00|FREQ=DAILY", "2027-01-05", "2027-01-04T11:00", "2027-01-05T11:00"),
+        # Past midnight: each night moves as a whole.
+        ("2027-01-04T23:00|FREQ=DAILY", "2027-01-05", "2027-01-05T01:00", "2027-01-06T01:00"),
+        # Another weekday.
+        ("2027-01-04T09:00|FREQ=WEEKLY", "2027-01-11", "2027-01-05T10:00", "2027-01-12T10:00"),
+        # A daily series that only begins later still runs on the skipped day.
+        ("2027-01-04T09:00|FREQ=DAILY", "2027-01-20", "2027-01-11T09:00", "2027-01-20T09:00"),
+        # To all-day and back.
+        ("2027-01-04T09:00|FREQ=DAILY", "2027-01-05", "2027-01-04", "2027-01-05"),
+        ("2027-01-04|FREQ=DAILY", "2027-01-05", "2027-01-04T09:00", "2027-01-05T09:00"),
+        # Across the clock change it is the reading that counts.
+        ("2027-03-22T09:00|FREQ=WEEKLY", "2027-03-29", "2027-03-22T11:00", "2027-03-29T11:00"),
+    ],
+)
+def test_skipped_dates_follow_a_new_start(series, skipped, change, expected):
+    start, rule = series.split("|")
+    event = _new_event()
+    _apply(event, title="S", start=start, recurrence=rule, add_exception_dates=[skipped])
+
+    _apply(event, start=change)
+
+    assert [value[: len(expected)] for value in _exdates(event)] == [expected]
 
 
-def test_resolve_birthday_calendar_matches_the_name_exactly():
-    """Resolution elsewhere compares display names exactly, so a differently
-    cased calendar is not this calendar - claiming it would only turn a clean
-    "not found" into a confusing one."""
-    assert event_mapping.resolve_birthday_calendar(["birthdays"]) == "Birthdays"
-
-
-def test_birthday_tag_follows_the_calendar():
-    assert event_mapping.birthday_tag_for("Birthdays") == "Birthday"
-    assert event_mapping.birthday_tag_for("Birthdays") == "Birthday"
-    assert event_mapping.birthday_tag_for("Family") == "Birthday"
-
-
-def test_birthday_fields_tags_with_the_given_tag():
-    fields = event_mapping.birthday_fields("Dad", "07-04", 1975, today=_TODAY, tag="Birthday")
-
-    assert fields.tags == ["Birthday"]
-    # Everything else about the convention is unchanged by the tag.
-    assert fields.title == "🎂 Dad (1975)"
-    assert fields.recurrence == "FREQ=YEARLY"
-    assert fields.visibility == "private"
-
-
-_TODAY = date(2026, 8, 24)
-
-
-def _birthday(name: str = "Dad", date_text: str = "07-04", year: int | None = None) -> EventFields:
-    return event_mapping.birthday_fields(name, date_text, year, today=_TODAY)
-
-
-def test_birthday_fields_writes_the_full_convention():
-    fields = _birthday("Dad", "07-04", 1975)
-
-    assert fields.title == "🎂 Dad (1975)"
-    assert (fields.start, fields.end) == ("1975-07-04", "1975-07-04")
-    assert fields.tags == ["Birthday"]
-    assert fields.visibility == "private"
-    assert fields.recurrence == "FREQ=YEARLY"
-    assert fields.reminders == ["-PT0M", "-P1D"]
-    assert fields.clear == ()
-
-
-def test_birthday_fields_starts_in_the_birth_year_so_the_age_is_readable():
-    # The whole point of the birth year as DTSTART: occurrence year - start
-    # year is the age. Starting "this year" would silently throw that away.
-    assert _birthday("Julia Beck", "02-02", 1996).start == "1996-02-02"
-
-
-def test_birthday_fields_takes_the_year_from_a_full_date():
-    fields = _birthday("Mom", "1981-02-05")
-
-    assert (fields.title, fields.start) == ("🎂 Mom (1981)", "1981-02-05")
-
-
-def test_birthday_fields_takes_the_year_from_a_title_read_back():
-    fields = _birthday("🎂 Dad (1975)", "07-04")
-
-    assert (fields.title, fields.start) == ("🎂 Dad (1975)", "1975-07-04")
-
-
-def test_birthday_fields_does_not_double_the_cake():
-    assert _birthday("🎂 Marlene", "09-03", 2008).title == "🎂 Marlene (2008)"
-
-
-def test_birthday_fields_accepts_the_same_year_from_several_sources():
-    fields = _birthday("Dad (1975)", "1975-07-04", 1975)
-
-    assert fields.title == "🎂 Dad (1975)"
-
-
-def test_birthday_fields_rejects_conflicting_years():
-    with pytest.raises(InvalidEventDataError, match="Conflicting birth years"):
-        _birthday("Dad (1975)", "1976-07-04")
-
-
-def test_birthday_fields_without_a_year_omits_it_and_starts_at_the_next_occurrence():
-    # 07-02 already passed in 2026 (today is 2026-08-24), so the series starts
-    # next year rather than in the past.
-    fields = _birthday("Grandma Walli", "07-02")
-
-    assert (fields.title, fields.start, fields.end) == (
-        "🎂 Grandma Walli",
-        "2027-07-02",
-        "2027-07-02",
+def test_the_last_date_of_a_series_stays_in_it_when_the_start_moves_to_a_later_hour():
+    event = _foreign_event(
+        "DTSTART;TZID=Europe/Berlin:20270104T090000\nRRULE:FREQ=DAILY;UNTIL=20270106T080000Z\n"
     )
 
+    _apply(event, start="2027-01-04T11:00")
 
-def test_birthday_fields_without_a_year_uses_this_year_when_still_ahead():
-    assert _birthday("Marlene", "09-03").start == "2026-09-03"
-
-
-def test_birthday_fields_without_a_year_counts_today_as_upcoming():
-    assert _birthday("Today", "08-24").start == "2026-08-24"
+    assert event_mapping.parse_vevent(event)["recurrence"] == "FREQ=DAILY;UNTIL=20270106T225959Z"
 
 
-def test_birthday_fields_without_a_year_finds_the_next_real_leap_day():
-    assert _birthday("Leap Year", "02-29").start == "2028-02-29"
+def test_a_start_that_does_not_move_leaves_the_series_alone():
+    event = _foreign_event(
+        "DTSTART;TZID=Europe/Berlin:20270104T090000\nRRULE:FREQ=DAILY;UNTIL=20270106T080000Z\n"
+        "EXDATE;TZID=Europe/Berlin:20270105T090000\n"
+    )
+    before = event.to_ical()
+
+    _apply(event, start="2027-01-04T09:00")
+
+    assert event.to_ical() == before
 
 
-def test_birthday_fields_rejects_a_leap_day_in_a_non_leap_birth_year():
-    with pytest.raises(InvalidEventDataError, match="1997 is not a leap year"):
-        _birthday("Leap Year", "02-29", 1997)
+# --- UNTIL ---
 
 
-def test_birthday_fields_keeps_a_leap_day_birth_year():
-    assert _birthday("Leap Year", "02-29", 1996).start == "1996-02-29"
+@pytest.mark.parametrize(
+    ("until", "stored"),
+    [
+        ("20270301", "20270301T225959Z"),
+        ("20270301T235959", "20270301T225959Z"),
+        ("20270301T080000Z", "20270301T080000Z"),
+    ],
+)
+def test_until_is_stored_the_way_rfc_5545_wants_it(until, stored):
+    event = _new_event()
+    _apply(event, title="S", start="2027-01-04T09:00", recurrence=f"FREQ=WEEKLY;UNTIL={until}")
+
+    assert event_mapping.parse_vevent(event)["recurrence"] == f"FREQ=WEEKLY;UNTIL={stored}"
+    _apply(event, add_exception_dates=["2027-03-01"])
+    with pytest.raises(InvalidEventDataError, match="names no occurrence"):
+        _apply(event, add_exception_dates=["2027-01-12T09:00"])
 
 
-@pytest.mark.parametrize("date", ["4.7.", "07/04", "2026-07", "07-04-1975", "July"])
-def test_birthday_fields_rejects_unparseable_date(date):
-    with pytest.raises(InvalidEventDataError, match="Could not parse date"):
-        _birthday("Dad", date)
+def test_until_on_the_first_day_itself_is_accepted():
+    event = _new_event()
+    _apply(event, title="S", start="2027-01-04T09:00", recurrence="FREQ=DAILY;UNTIL=20270104")
+
+    assert "rrule" in event
 
 
-def test_birthday_fields_rejects_an_impossible_month_day():
-    with pytest.raises(InvalidEventDataError, match="not a valid month/day"):
-        _birthday("Dad", "13-04")
+# --- zones of a series ---
 
 
-def test_birthday_fields_rejects_a_future_birth_year():
-    with pytest.raises(InvalidEventDataError, match="is in the future"):
-        _birthday("Baby", "07-04", 2027)
+@pytest.mark.parametrize("start", ["2027-03-22T09:00:00+01:00", "2027-03-22T08:00:00Z"])
+def test_a_new_series_with_an_offset_keeps_its_local_time(start):
+    event = _new_event()
+    _apply(event, title="S", start=start, end="2027-03-22T09:30:00+01:00", recurrence="FREQ=WEEKLY")
+
+    text = event.to_ical()
+    assert b"DTSTART;TZID=Europe/Berlin:20270322T090000" in text
+    assert b"DTEND;TZID=Europe/Berlin:20270322T093000" in text
 
 
-def test_birthday_fields_rejects_a_birth_date_still_ahead_this_year():
-    # The trap this guards: "birthday on October 10th" resolved to
-    # "2026-10-10" by a caller who meant the next celebration, not a birth
-    # year - which would put the person at age 0 next year.
-    with pytest.raises(InvalidEventDataError, match="Birth date 2026-10-10 is in the future"):
-        _birthday("Baby", "2026-10-10")
+def test_a_single_event_with_an_offset_stays_in_utc():
+    event = _new_event()
+    _apply(event, title="S", start="2027-03-22T09:00:00+01:00")
+
+    assert b"DTSTART:20270322T080000Z" in event.to_ical()
 
 
-def test_birthday_fields_accepts_a_birth_date_earlier_this_year():
-    # Same year, already past: a baby born this March is a real birthday.
-    assert _birthday("Baby", "2026-03-01").start == "2026-03-01"
+def test_a_windows_zone_name_is_not_replaced_by_utc():
+    event = _foreign_event(
+        "BEGIN:VTIMEZONE\nTZID:W. Europe Standard Time\n"
+        "BEGIN:STANDARD\nDTSTART:16010101T030000\nTZOFFSETFROM:+0200\nTZOFFSETTO:+0100\n"
+        "RRULE:FREQ=YEARLY;BYDAY=-1SU;BYMONTH=10\nEND:STANDARD\n"
+        "BEGIN:DAYLIGHT\nDTSTART:16010101T020000\nTZOFFSETFROM:+0100\nTZOFFSETTO:+0200\n"
+        "RRULE:FREQ=YEARLY;BYDAY=-1SU;BYMONTH=3\nEND:DAYLIGHT\nEND:VTIMEZONE\n"
+        "BEGIN:VEVENT\nDTSTART;TZID=W. Europe Standard Time:20270104T080000\n"
+        "RRULE:FREQ=WEEKLY\n"
+    )
+
+    _apply(event, start="2027-01-04T09:00")
+
+    assert b"DTSTART;TZID=Europe/Berlin:20270104T090000" in event.to_ical()
 
 
-def test_birthday_fields_rejects_a_two_digit_birth_year():
-    with pytest.raises(InvalidEventDataError, match="not a four-digit year"):
-        _birthday("Dad", "07-04", 75)
+def test_removing_a_date_that_an_earlier_attempt_removed_is_no_error():
+    event = _recurring()
 
-
-@pytest.mark.parametrize("name", ["", "   ", "🎂", "🎂 (1975)"])
-def test_birthday_fields_rejects_an_empty_name(name):
-    with pytest.raises(InvalidEventDataError, match="name must not be empty"):
-        _birthday(name, "07-04")
-
-
-def test_birthday_fields_defaults_today_to_the_server_timezone():
-    # No `today` given: the fallback start must be a real upcoming date, not
-    # whatever a naive utcnow would make of it.
-    fields = event_mapping.birthday_fields("Without year", "07-02")
-
-    today = datetime.now(mapping.get_default_timezone()).date()
-    assert date.fromisoformat(str(fields.start)) >= today
-
-
-def test_birthday_fields_round_trip_through_a_vevent():
-    # The convention has to survive being written and read back the way the
-    # existing entries in the birthday calendar look.
-    event = _new_event("birthday-1")
-    event_mapping.apply_event_fields(event, _birthday("Dad", "07-04", 1975))
-
-    parsed = event_mapping.parse_vevent(event)
-
-    assert parsed["title"] == "🎂 Dad (1975)"
-    assert (parsed["start"], parsed["end"]) == ("1975-07-04", "1975-07-04")
-    assert parsed["all_day"] is True
-    assert parsed["recurrence"] == "FREQ=YEARLY"
-    assert parsed["tags"] == ["Birthday"]
-    assert parsed["visibility"] == "private"
-    # Both reminders read back exactly as BIRTHDAY_REMINDERS spells them. The
-    # zero-length one used to come back as icalendar's "P0D" - same moment,
-    # different string - until reminder output was normalized on "-PT0M".
-    assert sorted(parsed["reminders"]) == ["-P1D", "-PT0M"]
+    with pytest.raises(InvalidEventDataError, match="no exception date"):
+        _apply(event, remove_exception_dates=["2026-07-27"])
+    fields = EventFields(remove_exception_dates=["2026-07-27"])
+    event_mapping.apply_event_fields(event, fields, repeated=True)

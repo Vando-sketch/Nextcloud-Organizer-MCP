@@ -33,14 +33,10 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .config import default_timezone_from_env
+# `config` is itself stdlib-only, so this module stays independent of the
+# vendored personal_auth.py and everything it imports (fastmcp, mcp).
+from .config import default_timezone_from_env, oauth_state_dir_from_env
 
-#: Mirrors personal_auth.DEFAULT_STATE_DIR - duplicated rather than imported
-#: so this module stays a plain stdlib script, independent of the vendored
-#: file and everything it (transitively) imports (fastmcp, mcp). (`config` is
-#: itself stdlib-only, so reading the configured timezone from it costs
-#: nothing of that independence.)
-DEFAULT_STATE_DIR = ".oauth-state"
 STATE_FILENAME = "oauth_tokens.json"
 
 _EMPTY_STATE: dict[str, dict[str, Any]] = {
@@ -145,6 +141,11 @@ def cmd_revoke(args: argparse.Namespace) -> int:
     state_file = state_file_path(args.state_dir)
     data = load_state(state_file)
     prefix: str = args.token_prefix
+    if not prefix:
+        # Every token starts with "", so an empty prefix (e.g. an unset shell
+        # variable) would silently revoke all of them.
+        print("Refusing to revoke with an empty token prefix.", file=sys.stderr)
+        return 1
 
     access_tokens: dict[str, Any] = data["access_tokens"]
     refresh_tokens: dict[str, Any] = data["refresh_tokens"]
@@ -197,11 +198,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--state-dir",
-        default=os.environ.get("MCP_OAUTH_STATE_DIR", DEFAULT_STATE_DIR),
+        default=oauth_state_dir_from_env(),
         help=(
-            "Directory holding oauth_tokens.json. Defaults to "
-            "$MCP_OAUTH_STATE_DIR, or "
-            f"{DEFAULT_STATE_DIR!r} if that's unset."
+            "Directory holding oauth_tokens.json. Defaults to the one the server "
+            "uses with the same environment and working directory: %(default)s"
         ),
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
