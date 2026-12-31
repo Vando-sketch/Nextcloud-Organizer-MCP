@@ -198,6 +198,8 @@ name a tool, use this table:
 
 ### Documentation
 
+- README: rewritten for 1.0.0. It says what Claude gets to see and how to set your timezone,
+  and its links to the documentation now work on PyPI too.
 - Deployment guide: local-only use without a public URL (loopback
   `PUBLIC_BASE_URL`, no consent password, `mcp-remote` and Claude Code setup,
   redirect-domain notes).
