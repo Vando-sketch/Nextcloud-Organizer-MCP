@@ -36,11 +36,11 @@ to it over standard CalDAV and the Notes REST API.
 
 | You say | What happens |
 |---|---|
-| "Add a high-priority task: finish the Q4 report by Thursday 5pm, remind me 2 hours before." | `create_task` with due date, priority and a `VALARM` reminder |
-| "Add a weekly team sync, Mondays 10:00." | `create_event` with an `RRULE` |
-| "Block Thursday 9-11 for the report." | `create_event_from_task` &mdash; a linked time block, task and event stay connected |
+| "Add a high-priority task: finish the Q4 report by Thursday 5pm, remind me 2 hours before." | `create_tasks` with due date, priority and a reminder |
+| "Add a weekly team sync, Mondays 10:00." | `create_events` with a weekly recurrence |
+| "Block Thursday 9-11 for the report." | `create_events` with `linked_task` &mdash; a time block that stays connected to the task |
 | "What does my Thursday look like?" | `get_agenda` &mdash; events (recurring ones expanded) and due tasks in one answer |
-| "Start a note for the Q4 report, then update just the status section." | `create_note`, `update_note_section` |
+| "Start a note for the Q4 report, then update just the status section." | `create_notes`, `update_note_section` |
 
 What Claude wrote shows up in the normal Nextcloud apps, immediately:
 
@@ -58,15 +58,20 @@ What Claude wrote shows up in the normal Nextcloud apps, immediately:
 
 ## Features
 
-- **Tasks** (VTODO): priorities, tags, reminders, subtasks, recurrence with exception dates, four-state status, batch update/delete/move.
-- **Calendars and events** (VEVENT): recurring events, attendees and RSVP, free/busy, sharing, ICS import/export, birthdays, batch operations, trash bin.
+- **Tasks** (VTODO): priorities, tags, reminders, subtasks, recurrence with exception dates, four-state status. Repeating tasks move to their next date when completed.
+- **Calendars and events** (VEVENT): recurring events, attendees and RSVP, free/busy, sharing, ICS import/export.
 - **Timeboxing**: turn a task into a calendar block and keep both linked.
 - **Notes**: create, search, append, replace a passage or a single Markdown section.
 - **Files** (opt-in, read-only): list, read text files and search by name, only inside
   the folders you allow with `NEXTCLOUD_FILES_ALLOWED_PATHS`.
 - **Combined day agenda**: events and due tasks together.
+- **Many at once**: create, change, complete, move or delete up to 200 entries in one call.
+- **Careful with deletes**: a task with subtasks, or a list with something in it, is not deleted
+  right away. The tool stops and says what would go with it. Deleted entries and whole lists can
+  be restored from the Nextcloud trash.
+- **Links** (opt-in): answers link to the entry in Nextcloud with `NEXTCLOUD_LINKS=1`.
 - **Safe by default**: OAuth 2.1 with a password consent page, `https://` enforced for Nextcloud, clean error messages instead of stack traces.
-- **51 tools**, plus the 3 opt-in file tools, documented in the [tool reference](docs/tools.md).
+- **41 tools**, plus the 3 opt-in file tools, documented in the [tool reference](docs/tools.md).
 
 ## Quick start
 

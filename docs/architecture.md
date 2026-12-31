@@ -4,12 +4,21 @@
 
 ```
 src/nextcloud_organizer_mcp/
-├── server.py         FastMCP app: tool definitions, error-to-ToolError translation, entrypoint
-├── personal_auth.py  OAuth 2.1 provider (vendored from crumrine/fastmcp-personal-auth)
-├── caldav_client.py  CalDavService: persistent CalDAV connection + task CRUD
-├── mapping.py        Task field vocabulary <-> iCalendar VTODO properties
-├── config.py         Settings.from_env(): all configuration from environment variables
-└── errors.py         User-facing exception hierarchy (TaskMcpError + subclasses)
+├── server.py          FastMCP app: tool definitions, error-to-ToolError translation, entrypoint
+├── tool_inputs.py     Input types of the tools, with the explanations clients see
+├── batch.py           The common answer of all tools that change something
+├── caldav_client.py   CalDavService: persistent CalDAV connection, tasks, events, sharing, trash
+├── mapping.py         Task fields <-> iCalendar VTODO properties, dates, repeating rules
+├── event_mapping.py   Event fields <-> iCalendar VEVENT properties
+├── notes_client.py    NotesService: notes through the REST API of the Notes app
+├── notes_mapping.py   Note fields <-> JSON of the Notes API
+├── notes_sections.py  Finds a Markdown section by its heading
+├── files_client.py    Read-only file access over WebDAV, limited to the allowed folders
+├── personal_auth.py   OAuth 2.1 provider (vendored from crumrine/fastmcp-personal-auth)
+├── admin.py           Command to list and revoke logins
+├── doctor.py          Command to check a public deployment
+├── config.py          Settings.from_env(): all configuration from environment variables
+└── errors.py          User-facing exception hierarchy (TaskMcpError + subclasses)
 
 Dockerfile            Two-stage image build (uv sync from uv.lock, non-root runtime); see docker.md
 compose.yaml          Compose service with the OAuth state volume; see docker.md
@@ -38,14 +47,18 @@ scripts/docker-*      Image smoke test (CI) and OAuth end-to-end check (integrat
    `threading.RLock` inside `CalDavService` serializes all actual CalDAV operations against
    the shared `DAVClient`/HTTP session - correctness over parallel Nextcloud access, while
    the event loop itself stays free.
-5. `mapping.py` converts between the tool-level field vocabulary and raw iCalendar
-   properties in both directions.
+5. `mapping.py` and `event_mapping.py` convert between the tool-level field vocabulary and
+   raw iCalendar properties in both directions.
+
+The note and file tools do not use CalDAV. `notes_client.py` and `files_client.py` send
+their own asynchronous HTTP requests, so they need neither the worker thread nor the lock.
 
 ## Design decisions
 
 **Connection reuse.** `DAVClient` and the discovered `Principal` are created once and
-kept for the process lifetime. Calendars and todos are still looked up per request —
-they are cheap single requests, and caching them would risk acting on stale state.
+kept for the process lifetime. The list of calendars and task lists is kept for up to 60
+seconds and is read again as soon as this server creates, renames or deletes one. Tasks and
+events are never cached, so a change is always based on what Nextcloud has now.
 
 **Auth: OAuth 2.1 via a vendored `PersonalAuthProvider`, not a static token.** Claude's
 connector UI (web, mobile, Desktop, Cowork) only exposes OAuth fields for custom
@@ -93,17 +106,19 @@ caldav 3.x uses `niquests` (a `requests` fork) as its HTTP backend; error transl
 **Property replacement, not appending.** `icalendar`'s `Component.add()` *appends* when a
 property already exists, which would silently produce duplicate `SUMMARY`/`DUE`/... lines
 on every update. `mapping._set()` therefore deletes the old value first. This is what
-makes `update_task`'s "only touch fields that were passed" contract safe.
+makes `update_tasks`' "only touch fields that were passed" contract safe.
 
 **Reminder semantics.** Relative `VALARM` triggers are anchored with
 `TRIGGER;RELATED=END` (i.e. relative to `DUE`) when the task has a due date, falling back
 to `RELATED=START`, matching Nextcloud Tasks' own "before due date" behavior. Absolute
 triggers are converted to UTC as RFC 5545 requires. Setting `reminders` on update
-replaces all existing alarms — merging alarm lists has no unambiguous semantics.
+replaces the alarms that the tools can show. One that is in the new list as well is left
+untouched, and so are alarms the tools cannot show, for example one counted from the end of
+an event.
 
-**UID generation client-side.** `create_task` generates the UID itself (uuid4) instead of
-reading it back from the server, saving a round-trip and making the return value reliable
-across servers.
+**UID generation client-side.** `create_tasks` and `create_events` generate the UIDs
+themselves (uuid4) before the first attempt. If the answer of Nextcloud gets lost, the
+retry writes the same object again and does not create a second one.
 
 **Error hierarchy.** `caldav`/HTTP exceptions never cross module boundaries:
 `caldav_client._translate()` maps them onto the small `errors.py` hierarchy
