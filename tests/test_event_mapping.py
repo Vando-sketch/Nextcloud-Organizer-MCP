@@ -1322,7 +1322,7 @@ def test_filter_events_invalid_uid_regex_raises():
 def test_filter_events_cleanup_filters_combined_shortlist_phone_created_events():
     """The cleanup sweep these filters exist for: hand-created phone events carry
     uppercase UUIDs and no reminders/visibility/tags."""
-    phone = dict(
+    phone: dict[str, Any] = dict(
         _event_dict(title="Dentist", start="2026-07-20"),
         uid="5D3A2F00-90AB-4CDE-9AAF-01",
         reminders=[],

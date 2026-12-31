@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
+from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import pytest
@@ -2581,7 +2582,7 @@ def test_filter_tasks_uid_regex_matches_the_series_uid_not_expanded_occurrence_u
 def test_filter_tasks_cleanup_filters_combined_shortlist_phone_created_tasks():
     """The cleanup sweep these filters exist for: hand-created phone tasks carry
     uppercase UUIDs and no reminders/visibility/tags."""
-    phone = dict(
+    phone: dict[str, Any] = dict(
         _task("5D3A2F00-90AB-4CDE-9AAF-000000000001", "2026-07-01"),
         reminders=[],
         visibility=None,
