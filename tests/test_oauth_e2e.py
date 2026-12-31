@@ -43,6 +43,7 @@ from pydantic import AnyUrl
 from starlette.responses import PlainTextResponse
 from starlette.routing import Route
 
+from nextcloud_organizer_mcp import admin
 from nextcloud_organizer_mcp.caldav_client import CalDavService
 from nextcloud_organizer_mcp.config import Settings
 from nextcloud_organizer_mcp.server import build_server
@@ -529,3 +530,42 @@ def test_root_deployment_adds_no_path_aware_discovery_routes(settings):
         "/.well-known/oauth-authorization-server",
         "/.well-known/oauth-protected-resource/mcp",
     ]
+
+
+def test_revoking_with_the_admin_cli_ends_a_login_on_the_running_server(settings):
+    # The server used to read its state only at startup: the revoked token kept
+    # working, and the next login wrote it back to the file.
+    def initialize(token: str) -> int:
+        return httpx.post(
+            f"{base}/mcp",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/json, text/event-stream",
+            },
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": {"name": "e2e", "version": "0"},
+                },
+            },
+        ).status_code
+
+    with running_server(settings) as base, httpx.Client(base_url=base) as http:
+        lost_client, lost = _full_flow(http)
+        _, kept = _full_flow(http)
+        assert initialize(lost["access_token"]) == 200
+
+        state_dir = settings.oauth_state_dir
+        assert admin.main(["--state-dir", state_dir, "revoke", lost["access_token"]]) == 0
+
+        assert initialize(lost["access_token"]) == 401
+        assert _refresh(http, lost_client, lost["refresh_token"]).status_code == 401
+        assert initialize(kept["access_token"]) == 200
+
+        _full_flow(http)
+        assert initialize(lost["access_token"]) == 401
+        assert lost["access_token"] not in (Path(state_dir) / "oauth_tokens.json").read_text()
