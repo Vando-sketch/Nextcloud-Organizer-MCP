@@ -7,6 +7,12 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Security
+
+- Locked `dnspython` updated to 2.9.2 on Python 3.11 and newer (CVE-2026-128089,
+  CVE-2026-114605), which includes the Docker image. There is no fixed version for
+  Python 3.10, so installs on 3.10 stay on 2.8.0.
+
 ### Added
 
 - `list_calendars` and `list_task_lists` return `read_only`: `true` if this account
