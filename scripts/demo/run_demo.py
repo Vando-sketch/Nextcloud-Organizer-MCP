@@ -23,8 +23,9 @@ from nextcloud_organizer_mcp.config import Settings
 from nextcloud_organizer_mcp.server import build_server
 
 TODAY = date.today()
-THURSDAY = TODAY + timedelta(days=(3 - TODAY.weekday()) % 7)
+# Both in next week, so nothing is overdue and one screenshot shows everything.
 NEXT_MONDAY = TODAY + timedelta(days=7 - TODAY.weekday())
+THURSDAY = NEXT_MONDAY + timedelta(days=3)
 
 
 def scenes() -> list[dict[str, Any]]:
@@ -138,11 +139,28 @@ def _short_uid(key: str, value: Any) -> Any:
     return value
 
 
+async def remove_example_event(client: Client) -> None:
+    """Nextcloud gives a new account an example event, on a day that the demo shows."""
+    found = await client.call_tool(
+        "list_events",
+        {
+            "start": TODAY.isoformat(),
+            "end": THURSDAY.isoformat(),
+            "search_text": "Example event",
+        },
+    )
+    for event in found.structured_content["result"]:
+        await client.call_tool(
+            "delete_events", {"calendar_name": event["calendar"], "event_uids": [event["uid"]]}
+        )
+
+
 async def main(out_path: str) -> None:
     mcp = build_server(Settings.from_env())
     transcript: list[dict[str, Any]] = []
     state: dict[str, Any] = {}
     async with Client(mcp) as client:
+        await remove_example_event(client)
         for scene in scenes():
             steps = []
             for name, args in scene["calls"]:
