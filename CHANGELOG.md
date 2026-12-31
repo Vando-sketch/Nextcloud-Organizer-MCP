@@ -7,6 +7,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-31
+
 ### Security
 
 - `dnspython` 2.9.2 or newer is now required (CVE-2026-128089, CVE-2026-114605).
@@ -133,7 +135,6 @@ name a tool, use this table:
   `ghcr.io/vando-sketch/nextcloud-organizer-mcp` with each release (tags
   `vX.Y.Z`, `X.Y`, `latest`), plus a `compose.yaml`. Runs as a non-root user and
   keeps the OAuth state in a `/data` volume. See [Running in Docker](docs/docker.md).
-
 - `nextcloud-organizer-mcp-doctor <url>` checks a deployment the way a remote
   MCP client sees it: DNS, TLS, the `/mcp` OAuth challenge, protected-resource
   and authorization-server discovery, advertised URLs that do not match the
@@ -931,7 +932,8 @@ High-level summary of the work packages from the initial code review:
   read-only `RRULE` surfacing; CalDAV rate-limit backoff; scheduled
   integration-test workflow.
 
-[Unreleased]: https://github.com/Vando-sketch/nextcloud-organizer-mcp/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/Vando-sketch/nextcloud-organizer-mcp/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/Vando-sketch/nextcloud-organizer-mcp/compare/v0.2.2...v1.0.0
 [0.2.2]: https://github.com/Vando-sketch/nextcloud-organizer-mcp/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/Vando-sketch/nextcloud-organizer-mcp/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/Vando-sketch/nextcloud-organizer-mcp/compare/v0.1.1...v0.2.0
