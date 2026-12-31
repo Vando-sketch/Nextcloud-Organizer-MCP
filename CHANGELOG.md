@@ -58,6 +58,9 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- Renewed access tokens now last `MCP_OAUTH_ACCESS_TOKEN_EXPIRY_SECONDS`
+  (default 30 days) like the first one. Every renewal was cut to 1 hour, so
+  connectors in Claude could show as expired soon after.
 - The consent form no longer posts outside a `PUBLIC_BASE_URL` path prefix. It
   submitted to `/consent` at the domain root, so behind a prefixed proxy the
   password reached Nextcloud instead of this server and authorization could not

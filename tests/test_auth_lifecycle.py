@@ -288,6 +288,32 @@ def test_refresh_token_rotation_preserves_bounded_expiry(tmp_path):
     run_async(scenario())
 
 
+def test_renewed_access_token_keeps_configured_lifetime(tmp_path):
+    # The base class hardcodes 1 hour for the replacement access token.
+    async def scenario():
+        lifetime = 30 * 24 * 60 * 60
+        provider = _provider(tmp_path, access_token_expiry_seconds=lifetime)
+        client, token = await issue_token(provider)
+        assert token.refresh_token is not None
+
+        for _ in range(2):
+            before = int(time.time())
+            loaded = await provider.load_refresh_token(client, token.refresh_token)
+            assert loaded is not None
+            token = await provider.exchange_refresh_token(client, loaded, scopes=[])
+            assert token.refresh_token is not None
+            assert token.expires_in == lifetime
+            stored = provider.access_tokens[token.access_token].expires_at
+            assert stored is not None and stored >= before + lifetime
+
+        # The lifetime must also be what a restarted server reads back.
+        restarted = _provider(tmp_path, access_token_expiry_seconds=lifetime)
+        reloaded = await restarted.load_access_token(token.access_token)
+        assert reloaded is not None and reloaded.expires_at == stored
+
+    run_async(scenario())
+
+
 def test_default_refresh_token_expiry_is_180_days(tmp_path):
     from nextcloud_organizer_mcp.personal_auth import DEFAULT_REFRESH_TOKEN_EXPIRY
 

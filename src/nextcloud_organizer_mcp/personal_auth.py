@@ -1,5 +1,5 @@
 # Vendored from https://github.com/crumrine/fastmcp-personal-auth
-# (commit as of 2026-07-08, file personal_auth.py), with six local
+# (commit as of 2026-07-08, file personal_auth.py), with seven local
 # patches (see "LOCAL PATCHES" below) - otherwise unmodified.
 #
 # fastmcp-personal-auth is not published as an installable package - its own
@@ -8,8 +8,9 @@
 # reformatted so that future updates can be diffed against upstream.
 #
 # LOCAL PATCHES (patches 1-2 applied 2026-07-09, patches 3-5 applied
-# 2026-07-10, patch 6 applied 2026-10-13), all confirmed by live reproduction
-# against a running instance, not just code review:
+# 2026-07-10, patch 6 applied 2026-10-13, patch 7 applied
+# 2026-12-30), all confirmed by live reproduction against a running instance, not
+# just code review:
 #
 # 1. PersonalAuthProvider.authorize() had an "auto-approve for allowed
 #    redirect domains" fallback in its password check that unconditionally
@@ -120,6 +121,14 @@
 #    outside the prefix, where the proxy hands it to whatever else owns the
 #    domain (typically Nextcloud). The action is now base_url's path plus
 #    /consent, which is unchanged ("/consent") for a root deployment.
+#
+# 7. (2026-12-30) Renewed access tokens ignored `access_token_expiry_seconds`.
+#    `InMemoryOAuthProvider.exchange_refresh_token` hardcodes its own
+#    module-level DEFAULT_ACCESS_TOKEN_EXPIRY_SECONDS (1 hour), so the first
+#    login lasted the configured 30 days but every renewal only 1 hour.
+#    `exchange_refresh_token` now re-stamps the stored access token's
+#    `expires_at` and the response's `expires_in`, next to the refresh-token
+#    re-stamp from patch 4.
 #
 # MIT License
 #
@@ -642,6 +651,12 @@ password (<code>MCP_OAUTH_PASSWORD</code>) to approve it.</p>
                 new_refresh_token.expires_at = int(
                     time.time() + self.refresh_token_expiry_seconds
                 )
+        # LOCAL PATCH 7: same for the replacement access token, which the base
+        # implementation always limits to 1 hour.
+        self.access_tokens[result.access_token].expires_at = int(
+            time.time() + self.access_token_expiry_seconds
+        )
+        result.expires_in = self.access_token_expiry_seconds
         self._save_state()
         return result
 
