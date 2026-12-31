@@ -51,6 +51,7 @@ outside the server's network is the quickest manual test: valid JSON with your p
 | Discovery URLs show `http://`, a backend IP or another host (Cloudflare Tunnel and proxies alike) | `PUBLIC_BASE_URL` does not exactly match the public `https://` hostname (no path, no `/mcp`); fix it and restart the server. |
 | The server stops at start: `MCP_OAUTH_PASSWORD is required...` | `PUBLIC_BASE_URL` or `MCP_HOST` is not local, so the server could be reached by others. Set a password. |
 | `Missing required environment variables` although a `.env` exists | Only Docker Compose reads `.env`. Without Docker, export the variables or use the service's env file. With Claude on the same computer, use `nextcloud-organizer-mcp stdio`, which needs only the three `NEXTCLOUD_` ones. |
+| The server stops at start: `NEXTCLOUD_LINKS must be 1...` | Set it to `1`, or to a full address such as `https://cloud.example.com`. Remove it if you want no links. |
 | `421 Misdirected Request` | The server has no password and was called under a public name. Set `PUBLIC_BASE_URL` to that name and set `MCP_OAUTH_PASSWORD`. |
 
 ## TLS termination
@@ -97,6 +98,9 @@ outside the server's network is the quickest manual test: valid JSON with your p
 | OAuth state lost after a restart | `MCP_OAUTH_STATE_DIR` isn't pointing at a persistent, writable path - in Docker the `/data` volume, with systemd the `StateDirectory` |
 | "Nextcloud rejected the CalDAV credentials" | Wrong username or expired/revoked app password |
 | "Could not reach the Nextcloud server" | Nextcloud is down, or the server's machine or container cannot reach it |
+| "Nextcloud refused this change (HTTP 404)" | The calendar or task list is probably shared with you without write access. See [Read-only calendars and lists](tools.md#read-only-calendars-and-lists). |
+| Links in the answers open the wrong address or nothing | `NEXTCLOUD_BASE_URL` is an internal address. Set `NEXTCLOUD_LINKS` to the address that you open in the browser. |
+| An instruction names a tool that does not exist | The tools were renamed after 0.2.x. See [Old tool, new tool](tools.md#old-tool-new-tool). |
 
 Server logs: `docker compose logs -f`, or `journalctl -u nextcloud-organizer-mcp -f` with
 systemd. On your computer (stdio), Claude Desktop keeps them in its own log folder

@@ -18,6 +18,64 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   This stops web pages that rebind their name to `127.0.0.1`, and tunnels pointed at
   the server by mistake, unless they rewrite the host name.
 
+### Changed: the tools
+
+**Claude needs less than half the tokens for the same requests.** We gave Claude Sonnet 5.6
+eight requests, ten times each, with 0.2.2 and with this version. All results were correct
+both times. The tokens went from 852,000 to 362,000, or by 57%. In apps that load tools on
+demand, such as Claude Code, it was 43%. The time stayed about the same.
+[How this was measured](assets/benchmark/README.md)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Vando-sketch/Nextcloud-Organizer-MCP/main/assets/benchmark/before-after-dark.svg">
+  <img alt="Tokens for the same eight requests: 852,000 with version 0.2.2, 362,000 with version 1.0.0" src="https://raw.githubusercontent.com/Vando-sketch/Nextcloud-Organizer-MCP/main/assets/benchmark/before-after-light.svg">
+</picture>
+
+**41 tools instead of 51, and most names and answers changed.** Your setup stays as it
+is. Reconnect if a client still shows the old names. If you wrote prompts or scripts that
+name a tool, use this table:
+
+| Before | Now |
+|---|---|
+| `create_task`, `create_event`, `create_note` | `create_tasks`, `create_events`, `create_notes` |
+| `update_task`, `update_event`, `update_note` | `update_tasks`, `update_events`, `update_notes` |
+| `delete_task`, `delete_event`, `delete_note` | `delete_tasks`, `delete_events`, `delete_notes` |
+| `move_task`, `move_event` | `move_tasks`, `move_events` |
+| `complete_task` | `complete_tasks` |
+| `update_exdates` | `add_exception_dates` and `remove_exception_dates` in `update_events` and `update_tasks` |
+| `create_event_from_task` | `create_events` with `linked_task` |
+| `list_events_for_task` | `list_events` with `linked_task` |
+| `search_notes` | `list_notes` with `search_text` |
+| `create_birthday` | `create_events` with a yearly `recurrence` |
+
+- These tools take 1 to 200 entries and answer alike:
+  `{"tasks": [...], "failed": [...]}`, with `events`, `notes` or `items` in place of
+  `tasks`. The rows are what a listing shows, so no second call is needed to see the
+  result. `failed` names each entry that did not work and why; if none worked, the call
+  fails.
+- Listings are short: empty fields are left out and long texts are cut after 200
+  characters. `get_task`, `get_event` and `get_note` return everything. The internal
+  CalDAV addresses (`url`, `list_url`, `source_url`) are gone.
+- Tool descriptions are shorter. The background moved to the
+  [tool reference](docs/tools.md).
+- **Completing a repeating task moves it to its next date**, as in the Nextcloud app. The
+  finished date is kept as a completed task of its own. Open subtasks are completed too.
+- **A task with subtasks is not deleted or moved without them.** The call stops and names
+  them, unless `with_subtasks` is set. In the same way, `delete_task_list` and
+  `delete_calendar` stop when something is inside, unless `with_tasks` or `with_events`
+  is set.
+- A subtask that moves to another list without its parent becomes a normal task there.
+- `update_tasks`, `update_events` and `update_notes` ignore empty values. Only
+  `clear_fields` empties a field.
+- `list_events` with `start` and `end` returns one row per date of a repeating event.
+- In `list_tasks` and `list_events`, `missing` replaces `without_reminder`,
+  `without_visibility` and `without_tags`. `compact` and `uid_regex` are gone.
+- The name of a list or calendar is found in any case, if only one fits. A new one whose
+  name differs from an existing one only in case is refused.
+- `create_task_list`, `rename_task_list` and the calendar tools take `name` and
+  `new_name` instead of `display_name` and `new_display_name`.
+- A declined invitation is called `declined`, no longer `cancelled`.
+
 ### Changed
 
 - **Python 3.11 or newer is required.** There is no fixed `dnspython` for 3.10.
@@ -35,6 +93,14 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- `update_tasks` and `update_events` have `add_tags` and `remove_tags`, which leave the
+  other tags alone.
+- Tasks show their `completed_date`, and `list_tasks` can filter by `completed_after`.
+  `get_task` lists the subtasks.
+- `list_trash` and `restore_from_trash` also handle whole task lists and calendars, and
+  several entries in one call.
+- Links to open a task, event, note or file in Nextcloud. Off by default: set
+  `NEXTCLOUD_LINKS=1` and answers contain `nextcloud_link`.
 - `list_calendars` and `list_task_lists` return `read_only`: `true` if this account
   cannot change the entries in it, `null` if the server did not say (#107).
 - Read-only Nextcloud Files tools `list_files`, `read_file` (UTF-8 text) and
@@ -91,8 +157,7 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   traceback that names the first.
 - Deleting a task or event from a calendar shared read-only no longer reports
   success (#107). Nextcloud refuses such a delete with HTTP 404, which was taken
-  for "already gone". `delete_task`, `delete_tasks`, `delete_event` and
-  `delete_events` now fail with an error saying the calendar is probably
+  for "already gone". `delete_tasks` and `delete_events` now fail with an error saying the calendar is probably
   read-only. Creating, updating and moving on such a calendar already failed and
   now gives the same reason instead of a generic one.
 - Renewed access tokens now last `MCP_OAUTH_ACCESS_TOKEN_EXPIRY_SECONDS`
@@ -102,16 +167,39 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   submitted to `/consent` at the domain root, so behind a prefixed proxy the
   password reached Nextcloud instead of this server and authorization could not
   complete.
-- `create_birthday` again keeps filing birthdays in an existing legacy
-  `Geburtstage` calendar (tagged `Geburtstag`) when no `Birthdays` calendar
-  exists. The German-to-English rename had overwritten both legacy names with
-  the English ones, so the fallback never triggered and a new `Birthdays`
-  calendar was created next to the old one.
+- When a repeating event or task moves to another time, its skipped dates and the
+  occurrences you changed one by one move along. Before, skipped dates came back and
+  changed ones appeared twice.
+- A repeating event or task created with a time like `09:00+01:00` keeps its local time
+  when the clocks change. So does one from Outlook when its time is changed.
+- An end date in a recurrence (`UNTIL`) works in every form. Some forms hid a repeating
+  task from the agenda and kept its dates from being skipped.
+- Repeating tasks are listed with the right dates if their start is in another time zone.
+- Nextcloud's Calendar and Tasks apps drew events and tasks from another time zone up to an
+  hour off for half of the year. Entries written by an older version are corrected the
+  next time this server changes them.
+- All-day events count for your day in every time zone. Before, `list_events` and
+  `get_free_busy` could miss one or show it on the day before or after.
+- `append_to_note`, `replace_in_note` and `update_note_section` no longer lose text when
+  a note is edited twice at the same moment.
+- Reminders of a task can still be replaced after a due date was added or removed.
+- `get_free_busy` for yourself counted a repeating event on its first date only, so its
+  dates in the period looked free. An all-day event without an end counted as free too.
+- `share_calendar` reported success for a user who does not exist. It now checks the
+  result and fails.
+- Creating several lists or calendars no longer hangs. Nextcloud allows about 10 per
+  hour, and the server waited silently for that hour to pass; it now says so at once.
+- A task list or calendar can be created again under the same name however often it was
+  deleted. After five times the server refused, because Nextcloud keeps the old ones in its
+  trash.
+- A Nextcloud without the Notes app is named as the cause, instead of "note not found".
 - `nextcloud-organizer-mcp-admin revoke ""` is now refused. An empty prefix
   matched every token and revoked all of them.
 
 ### Documentation
 
+- README: rewritten for 1.0.0. It says what Claude gets to see and how to set your timezone,
+  and its links to the documentation now work on PyPI too.
 - Deployment guide: local-only use without a public URL (loopback
   `PUBLIC_BASE_URL`, no consent password, `mcp-remote` and Claude Code setup,
   redirect-domain notes).

@@ -23,6 +23,7 @@ _CONFIG_ENV_VARS = (
     "MCP_OAUTH_ACCESS_TOKEN_EXPIRY_SECONDS",
     "MCP_OAUTH_REFRESH_TOKEN_EXPIRY_SECONDS",
     "MCP_OAUTH_ALLOWED_REDIRECT_DOMAINS",
+    "NEXTCLOUD_LINKS",
 )
 
 
@@ -673,4 +674,43 @@ def test_files_allowed_paths_rejects_parent_segments(monkeypatch: pytest.MonkeyP
     _set_required_env(monkeypatch)
     monkeypatch.setenv("NEXTCLOUD_FILES_ALLOWED_PATHS", "/Schule/../Privat")
     with pytest.raises(ConfigError, match=r"\.\."):
+        Settings.from_env()
+
+
+# --- NEXTCLOUD_LINKS ---
+
+
+@pytest.mark.parametrize("raw", [None, "", "0", "false", "No", " off "])
+def test_links_are_off_by_default_and_when_switched_off(
+    monkeypatch: pytest.MonkeyPatch, raw: str | None
+) -> None:
+    _set_required_env(monkeypatch)
+    if raw is not None:
+        monkeypatch.setenv("NEXTCLOUD_LINKS", raw)
+    assert Settings.from_env().link_base_url is None
+
+
+@pytest.mark.parametrize("raw", ["1", "true", " YES ", "on"])
+def test_links_switched_on_use_the_nextcloud_base_url(
+    monkeypatch: pytest.MonkeyPatch, raw: str
+) -> None:
+    _set_required_env(monkeypatch)
+    monkeypatch.setenv("NEXTCLOUD_LINKS", raw)
+    settings = Settings.from_env()
+    assert settings.link_base_url == settings.notes_base_url.rstrip("/")
+
+
+def test_links_can_use_their_own_address(monkeypatch: pytest.MonkeyPatch) -> None:
+    _set_required_env(monkeypatch)
+    monkeypatch.setenv("NEXTCLOUD_LINKS", "https://files.example.com/nextcloud/")
+    assert Settings.from_env().link_base_url == "https://files.example.com/nextcloud"
+
+
+@pytest.mark.parametrize(
+    "raw", ["2", "cloud.example.com", "ftp://cloud.example.com", "https://x.example.com/?a=1"]
+)
+def test_links_reject_a_wrong_value(monkeypatch: pytest.MonkeyPatch, raw: str) -> None:
+    _set_required_env(monkeypatch)
+    monkeypatch.setenv("NEXTCLOUD_LINKS", raw)
+    with pytest.raises(ConfigError, match="NEXTCLOUD_LINKS"):
         Settings.from_env()

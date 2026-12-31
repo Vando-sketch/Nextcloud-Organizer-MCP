@@ -39,6 +39,7 @@ _PROPS = """
     <d:getcontenttype/>
     <d:resourcetype/>
     <oc:size/>
+    <oc:fileid/>
 """
 
 _PROPFIND_BODY = f"""<?xml version="1.0" encoding="utf-8"?>
@@ -113,7 +114,10 @@ class FilesService:
         allowed_paths: tuple[str, ...],
         timeout: int = 30,
         transport: httpx.AsyncBaseTransport | None = None,
+        link_base: str | None = None,
     ) -> None:
+        # Where `nextcloud_link` points to, or None to return no links.
+        self._link_base = link_base.rstrip("/") if link_base else None
         self._username = username
         self._allowed = tuple(allowed_paths)
         dav_root = f"{base_url.rstrip('/')}/remote.php/dav/"
@@ -194,16 +198,18 @@ class FilesService:
                 size = int(size_text) if size_text else None
             except ValueError:
                 size = None
-            entries.append(
-                {
-                    "path": path,
-                    "name": posixpath.basename(path) or "/",
-                    "type": "folder" if is_dir else "file",
-                    "size": size,
-                    "content_type": None if is_dir else prop.findtext(f"{_DAV}getcontenttype"),
-                    "modified": prop.findtext(f"{_DAV}getlastmodified"),
-                }
-            )
+            entry = {
+                "path": path,
+                "name": posixpath.basename(path) or "/",
+                "type": "folder" if is_dir else "file",
+                "size": size,
+                "content_type": None if is_dir else prop.findtext(f"{_DAV}getcontenttype"),
+                "modified": prop.findtext(f"{_DAV}getlastmodified"),
+            }
+            file_id = prop.findtext(f"{_OC}fileid")
+            if self._link_base is not None and file_id:
+                entry["nextcloud_link"] = f"{self._link_base}/index.php/f/{file_id}"
+            entries.append(entry)
         return entries
 
     # --- public operations ---

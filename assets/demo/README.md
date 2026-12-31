@@ -23,6 +23,7 @@ podman run -d --name nc-demo -p 8088:80 -e SQLITE_DATABASE=nextcloud \
 # wait for http://localhost:8088/status.php to report "installed":true
 for a in calendar tasks notes; do podman exec -u www-data nc-demo php occ app:install $a; done
 podman exec -u www-data nc-demo php occ app:disable firstrunwizard
+podman restart nc-demo  # or the web server may not know the new apps yet
 
 # 2. Run the scripted scenes against the real server
 export NEXTCLOUD_BASE_URL=http://localhost:8088 NEXTCLOUD_USERNAME=demo \

@@ -159,6 +159,19 @@ Then run `/mcp` in Claude Code, choose `nextcloud`, and enter the password in th
 
 Try it: "Which task lists do I have?"
 
+## Optional settings
+
+Put these in `.env` and run `docker compose up -d` again. If Claude starts the server on your
+computer, put them next to the other `NEXTCLOUD_` values and restart Claude.
+
+| Setting | What it does |
+|---|---|
+| `NEXTCLOUD_LINKS=1` | Adds a link to every task, event, note and file that opens it in Nextcloud. If your browser needs another address than the one in `NEXTCLOUD_BASE_URL`, set that address instead of `1`, for example `NEXTCLOUD_LINKS=https://cloud.example.com`. Without this setting there are no links. |
+| `NEXTCLOUD_FILES_ALLOWED_PATHS=/School,/Work/Reports` | Lets Claude read files in these folders, see [Files](tools.md#files). Without it there are no file tools. |
+| `MCP_DEFAULT_TIMEZONE=Europe/Berlin` | Your timezone. This is the default, see [Dates and times](tools.md#dates-and-times). |
+
+All settings are in [`.env.example`](../.env.example).
+
 ## Update
 
 ```bash

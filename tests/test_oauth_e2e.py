@@ -365,7 +365,7 @@ def test_previous_protocol_version_session_still_works(shared_base):
         # Claude decides approval prompts from these hints; on the wire the keys
         # are camelCase whatever the Python attribute names are.
         assert tools["list_task_lists"]["annotations"]["readOnlyHint"] is True
-        assert tools["delete_task"]["annotations"]["destructiveHint"] is True
+        assert tools["delete_tasks"]["annotations"]["destructiveHint"] is True
 
 
 @pytest.mark.parametrize("application_type", ["web", "native"])

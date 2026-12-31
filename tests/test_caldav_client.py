@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import inspect
 import logging
 import re
@@ -10,6 +11,7 @@ from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, PropertyMock, patch
+from urllib.parse import quote, unquote
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -98,6 +100,29 @@ def service(mock_dav_client) -> CalDavService:
     return CalDavService(url="https://cloud.example.com/dav/", username="u", password="p")
 
 
+@pytest.fixture(autouse=True)
+def finished_dates_go_through_save_todo(monkeypatch):
+    """Let the tests see a stored finished date where they see every other new task."""
+
+    class StoredTodo:
+        def __init__(self, client, *, data, parent):
+            self.data, self.parent = data, parent
+
+        def save(self):
+            return self.parent.save_todo(ical=self.data)
+
+    monkeypatch.setattr(caldav_client_module, "DAVTodo", StoredTodo)
+
+
+def _todo_obj(uid: str = "task-1", **fields) -> MagicMock:
+    todo = Todo()
+    todo.add("uid", uid)
+    mapping.apply_task_fields(todo, mapping.TaskFields(**fields))
+    obj = MagicMock()
+    obj.icalendar_component = todo
+    return obj
+
+
 # --- HTTP timeout (A2) ---
 
 
@@ -131,7 +156,7 @@ def principal(mock_dav_client):
     return mock_dav_client.return_value.principal.return_value
 
 
-def test_list_task_lists_returns_names_and_urls(service, principal):
+def test_list_task_lists_returns_names(service, principal):
     cal1 = _make_calendar("Personal", "https://cloud.example.com/dav/personal/")
     cal2 = _make_calendar("Work", "https://cloud.example.com/dav/work/")
     principal.calendars.return_value = [cal1, cal2]
@@ -139,8 +164,8 @@ def test_list_task_lists_returns_names_and_urls(service, principal):
     result = service.list_task_lists()
 
     assert result == [
-        {"name": "Personal", "url": "https://cloud.example.com/dav/personal/", "read_only": None},
-        {"name": "Work", "url": "https://cloud.example.com/dav/work/", "read_only": None},
+        {"name": "Personal", "read_only": None},
+        {"name": "Work", "read_only": None},
     ]
 
 
@@ -159,10 +184,7 @@ def test_create_task_list_creates_and_returns_info(service, principal):
     principal.make_calendar.assert_called_once_with(
         name="Groceries", cal_id="groceries", supported_calendar_component_set=["VTODO"]
     )
-    assert result == {
-        "name": "Groceries",
-        "url": "https://cloud.example.com/dav/calendars/u/groceries/",
-    }
+    assert result == {"name": "Groceries"}
 
 
 def test_create_task_list_slugifies_display_name(service, principal):
@@ -373,30 +395,26 @@ def test_rename_task_list_sets_display_name_and_returns_info(service, principal)
     (props,), _ = calendar.set_properties.call_args
     assert len(props) == 1
     assert str(props[0]) == str(dav.DisplayName("Shopping"))
-    assert result == {
-        "name": "Shopping",
-        "url": "https://cloud.example.com/dav/groceries/",
-    }
+    assert result == {"name": "Shopping"}
 
 
-def test_rename_task_list_updates_cache(service, principal):
+def test_rename_task_list_leaves_nothing_cached(service, principal):
     calendar = _make_calendar("Groceries")
     principal.calendars.return_value = [calendar]
+    service.list_tasks("Groceries")
 
     service.rename_task_list("Groceries", "Shopping")
+    listings = principal.calendars.call_count
 
-    # New name is served from the cache without a fresh PROPFIND...
+    # Both names are resolved against a fresh listing: the new one is found...
     calendar.get_display_name.return_value = "Shopping"
     calendar.todos.return_value = []
     service.list_tasks("Shopping")
-    assert principal.calendars.call_count == 1
+    assert principal.calendars.call_count == listings + 1
 
-    # ...and the old name is gone from the cache, so it has to resolve fresh
-    # (and fail, since no calendar is named "Groceries" anymore).
-    principal.calendars.return_value = []
+    # ...and the old one is not answered from the cache.
     with pytest.raises(TaskListNotFoundError):
         service.list_tasks("Groceries")
-    assert principal.calendars.call_count == 2
 
 
 def test_rename_task_list_requires_new_display_name(service):
@@ -506,8 +524,8 @@ def test_list_tasks_parses_todos(service, principal):
             "exception_dates": [],
             "recurrence_id": None,
             "series_uid": None,
+            "completed_date": None,
             "list": "Personal",
-            "list_url": "https://cloud.example.com/dav/personal/",
         }
     ]
 
@@ -630,10 +648,6 @@ def test_list_tasks_all_lists_reaches_both_lists_sharing_a_display_name(service,
 
     assert [t["uid"] for t in result] == ["in-a", "in-b"]
     assert [t["list"] for t in result] == ["Dup", "Dup"]
-    assert [t["list_url"] for t in result] == [
-        "https://cloud.example.com/dav/dup-a/",
-        "https://cloud.example.com/dav/dup-b/",
-    ]
 
 
 def test_list_tasks_named_duplicate_list_is_still_ambiguous(service, principal):
@@ -804,29 +818,33 @@ def test_get_agenda_sorts_tasks_by_due_time(service, principal):
     assert {t["list"] for t in result["tasks"]} == {"Private"}
 
 
-def test_create_task_saves_ical_and_returns_uid(service, principal):
+def test_create_task_saves_ical_and_returns_the_row(service, principal):
     calendar = _make_calendar("Personal")
     principal.calendars.return_value = [calendar]
 
-    uid = service.create_task("Personal", mapping.TaskFields(title="New task"))
+    result = service.create_tasks("Personal", [mapping.TaskFields(title="New task")])
 
     calendar.save_todo.assert_called_once()
     _, kwargs = calendar.save_todo.call_args
     assert "BEGIN:VTODO" in kwargs["ical"]
-    assert uid in kwargs["ical"]
+    assert list(result) == ["tasks"]
+    [row] = result["tasks"]
+    assert row["title"] == "New task"
+    assert row["list"] == "Personal"
+    assert f"UID:{row['uid']}" in kwargs["ical"]
     assert "New task" in kwargs["ical"]
 
 
 def test_create_task_with_status_completed_writes_a_completed_task(service, principal):
     """Importing a finished task is one call: STATUS, PERCENT-COMPLETE and
-    COMPLETED all land in the created VTODO, exactly as complete_task would
+    COMPLETED all land in the created VTODO, exactly as complete_tasks would
     have written them in a second round-trip."""
     calendar = _make_calendar("Personal")
     principal.calendars.return_value = [calendar]
 
-    service.create_task(
+    service.create_tasks(
         "Personal",
-        mapping.TaskFields(title="Already completed", status="completed"),
+        [mapping.TaskFields(title="Already completed", status="completed")],
     )
 
     _, kwargs = calendar.save_todo.call_args
@@ -845,7 +863,10 @@ def test_create_task_with_status_writes_that_status(service, principal, label, i
     calendar = _make_calendar("Personal")
     principal.calendars.return_value = [calendar]
 
-    service.create_task("Personal", mapping.TaskFields(title="Task", status=label))
+    service.create_tasks(
+        "Personal",
+        [mapping.TaskFields(title="Task", status=label)],
+    )
 
     _, kwargs = calendar.save_todo.call_args
     todo = next(c for c in Calendar.from_ical(kwargs["ical"]).walk("VTODO"))
@@ -859,7 +880,10 @@ def test_create_task_status_rejects_an_unknown_label(service, principal):
     principal.calendars.return_value = [calendar]
 
     with pytest.raises(InvalidTaskDataError, match="Unknown status"):
-        service.create_task("Personal", mapping.TaskFields(title="Task", status="done"))
+        service.create_tasks(
+            "Personal",
+            [mapping.TaskFields(title="Task", status="done")],
+        )
 
     calendar.save_todo.assert_not_called()
 
@@ -869,7 +893,10 @@ def test_create_task_without_status_writes_no_status_property(service, principal
     calendar = _make_calendar("Personal")
     principal.calendars.return_value = [calendar]
 
-    service.create_task("Personal", mapping.TaskFields(title="Task"))
+    service.create_tasks(
+        "Personal",
+        [mapping.TaskFields(title="Task")],
+    )
 
     _, kwargs = calendar.save_todo.call_args
     todo = next(c for c in Calendar.from_ical(kwargs["ical"]).walk("VTODO"))
@@ -878,14 +905,14 @@ def test_create_task_without_status_writes_no_status_property(service, principal
 
 
 def test_create_task_explicit_progress_wins_over_status(service, principal):
-    """Same precedence update_task already gives the pair, so a task can be
+    """Same precedence update_tasks already gives the pair, so a task can be
     imported as completed-but-recorded-at-90% without a follow-up write."""
     calendar = _make_calendar("Personal")
     principal.calendars.return_value = [calendar]
 
-    service.create_task(
+    service.create_tasks(
         "Personal",
-        mapping.TaskFields(title="Task", status="completed", progress_percent=90),
+        [mapping.TaskFields(title="Task", status="completed", progress_percent=90)],
     )
 
     _, kwargs = calendar.save_todo.call_args
@@ -897,18 +924,20 @@ def test_create_task_explicit_progress_wins_over_status(service, principal):
 def test_create_task_with_zoned_dates_writes_matching_vtimezone(service, principal):
     """Since 5.7 a task's DTSTART/DUE can reference a TZID, and RFC 5545 3.6.5
     requires a matching VTIMEZONE in the same VCALENDAR - otherwise no other
-    client can resolve the reference. Same guarantee `create_event` already
+    client can resolve the reference. Same guarantee `create_events` already
     gives; DUE needs it as much as DTSTART does."""
     calendar = _make_calendar("Personal")
     principal.calendars.return_value = [calendar]
 
-    service.create_task(
+    service.create_tasks(
         "Personal",
-        mapping.TaskFields(
-            title="Take out the trash",
-            start_date="2026-07-20T09:00:00",
-            due_date="2026-07-20T18:00:00",
-        ),
+        [
+            mapping.TaskFields(
+                title="Take out the trash",
+                start_date="2026-07-20T09:00:00",
+                due_date="2026-07-20T18:00:00",
+            )
+        ],
     )
 
     _, kwargs = calendar.save_todo.call_args
@@ -926,9 +955,9 @@ def test_create_task_with_a_due_only_zone_still_writes_its_vtimezone(service, pr
     calendar = _make_calendar("Personal")
     principal.calendars.return_value = [calendar]
 
-    service.create_task(
+    service.create_tasks(
         "Personal",
-        mapping.TaskFields(title="Submission", due_date="2026-07-20T18:00:00"),
+        [mapping.TaskFields(title="Submission", due_date="2026-07-20T18:00:00")],
     )
 
     _, kwargs = calendar.save_todo.call_args
@@ -950,8 +979,8 @@ def test_update_task_with_named_zone_adds_matching_vtimezone(service, principal)
     todo_obj.icalendar_instance = instance
     calendar.get_todo_by_uid.return_value = todo_obj
 
-    service.update_task(
-        "Personal", "abc", mapping.TaskFields(start_date="2026-07-20T09:00:00 America/New_York")
+    service.update_tasks(
+        "Personal", ["abc"], mapping.TaskFields(start_date="2026-07-20T09:00:00 America/New_York")
     )
 
     vtimezones = [c for c in instance.subcomponents if c.name == "VTIMEZONE"]
@@ -959,9 +988,14 @@ def test_update_task_with_named_zone_adds_matching_vtimezone(service, principal)
     assert instance.subcomponents.index(vtimezones[0]) < instance.subcomponents.index(todo)
 
 
-def test_create_task_without_title_raises(service):
-    with pytest.raises(InvalidTaskDataError):
-        service.create_task("Personal", mapping.TaskFields())
+def test_create_task_without_title_raises(service, principal):
+    calendar = _make_calendar("Personal")
+    principal.calendars.return_value = [calendar]
+
+    with pytest.raises(InvalidTaskDataError, match="title"):
+        service.create_tasks("Personal", [mapping.TaskFields()])
+
+    calendar.save_todo.assert_not_called()
 
 
 def test_update_task_applies_fields_and_saves(service, principal):
@@ -975,7 +1009,7 @@ def test_update_task_applies_fields_and_saves(service, principal):
     todo_obj.icalendar_component = todo
     calendar.get_todo_by_uid.return_value = todo_obj
 
-    service.update_task("Personal", "abc", mapping.TaskFields(title="New_text"))
+    service.update_tasks("Personal", ["abc"], mapping.TaskFields(title="New_text"))
 
     todo_obj.save.assert_called_once()
     assert str(todo.get("summary")) == "New_text"
@@ -987,13 +1021,13 @@ def test_update_task_not_found_raises(service, principal):
     calendar.get_todo_by_uid.side_effect = caldav_error.NotFoundError("no such task")
 
     with pytest.raises(TaskNotFoundError):
-        service.update_task("Personal", "missing-uid", mapping.TaskFields(title="x"))
+        service.update_tasks("Personal", ["missing-uid"], mapping.TaskFields(title="x"))
 
 
 def test_update_task_targets_the_master_component_not_an_override(service, principal):
     """A recurring task's VCALENDAR can hold a master VTODO plus one or more
     override subcomponents (RECURRENCE-ID present) for individual instance
-    exceptions. update_task must edit the master - not whichever VTODO
+    exceptions. update_tasks must edit the master - not whichever VTODO
     `icalendar_component` happens to resolve to - so a caller editing "the
     task" doesn't silently end up writing an instance exception instead
     (5.10)."""
@@ -1021,7 +1055,7 @@ def test_update_task_targets_the_master_component_not_an_override(service, princ
     todo_obj.icalendar_component = override
     calendar.get_todo_by_uid.return_value = todo_obj
 
-    service.update_task("Personal", "abc", mapping.TaskFields(title="New_text"))
+    service.update_tasks("Personal", ["abc"], mapping.TaskFields(title="New_text"))
 
     todo_obj.save.assert_called_once()
     assert str(master.get("summary")) == "New_text"
@@ -1030,7 +1064,7 @@ def test_update_task_targets_the_master_component_not_an_override(service, princ
 
 def test_update_task_falls_back_to_icalendar_component_when_no_master_present(service, principal):
     """If every VTODO in the instance carries a RECURRENCE-ID (no master
-    found - e.g. a malformed/partial object), update_task must not crash;
+    found - e.g. a malformed/partial object), update_tasks must not crash;
     it degrades to the pre-5.10 behaviour of editing icalendar_component."""
     calendar = _make_calendar("Personal")
     principal.calendars.return_value = [calendar]
@@ -1048,7 +1082,7 @@ def test_update_task_falls_back_to_icalendar_component_when_no_master_present(se
     todo_obj.icalendar_component = override
     calendar.get_todo_by_uid.return_value = todo_obj
 
-    service.update_task("Personal", "abc", mapping.TaskFields(title="New_text"))
+    service.update_tasks("Personal", ["abc"], mapping.TaskFields(title="New_text"))
 
     todo_obj.save.assert_called_once()
     assert str(override.get("summary")) == "New_text"
@@ -1123,31 +1157,36 @@ def test_get_agenda_shows_a_recurring_task_due_that_day(service, principal):
 
     assert [t["due_date"] for t in result["tasks"]] == ["2026-09-29T18:00:00+02:00"]
     assert result["tasks"][0]["series_uid"] == "trash"
-    assert result["tasks"][0]["source_url"] == result["tasks"][0]["list_url"]
+    assert result["tasks"][0]["list"] == "Private"
 
 
 @pytest.mark.parametrize(
     "call",
     [
-        lambda svc: svc.update_task("Personal", "trash#2026-09-08", mapping.TaskFields(title="X")),
-        lambda svc: svc.complete_task("Personal", "trash#2026-09-08"),
-        lambda svc: svc.delete_task("Personal", "trash#2026-09-08"),
+        lambda svc: svc.update_tasks(
+            "Personal", ["trash#2026-09-08"], mapping.TaskFields(title="X")
+        ),
+        lambda svc: svc.complete_tasks("Personal", ["trash#2026-09-08"]),
+        lambda svc: svc.delete_tasks("Personal", ["trash#2026-09-08"]),
+        lambda svc: svc.move_tasks("Personal", ["trash#2026-09-08"], "Work"),
         lambda svc: svc.get_task("Personal", "trash#2026-09-08"),
     ],
-    ids=["update", "complete", "delete", "get"],
+    ids=["update", "complete", "delete", "move", "get"],
 )
 def test_task_write_paths_reject_an_expanded_occurrence_uid(service, principal, call):
     """An expanded instance is a read-only view of one date. Handing its uid back
     must fail loudly, naming the series - not silently edit or complete the whole
     series the caller only meant to touch one occurrence of."""
     calendar = _make_calendar("Personal")
-    principal.calendars.return_value = [calendar]
+    work = _make_calendar("Work", "https://cloud.example.com/dav/work/")
+    principal.calendars.return_value = [calendar, work]
 
     with pytest.raises(InvalidTaskDataError, match="series_uid"):
         call(service)
 
     calendar.get_todo_by_uid.assert_not_called()
-    principal.calendars.assert_not_called()
+    calendar.save_todo.assert_not_called()
+    service._client.delete.assert_not_called()
 
 
 def test_task_write_paths_still_accept_the_series_uid(service, principal):
@@ -1162,30 +1201,35 @@ def test_task_write_paths_still_accept_the_series_uid(service, principal):
     calendar.get_todo_by_uid.return_value = todo_obj
     principal.calendars.return_value = [calendar]
 
-    service.update_task("Personal", "wei#rd", mapping.TaskFields(title="New_text"))
+    service.update_tasks("Personal", ["wei#rd"], mapping.TaskFields(title="New_text"))
 
     assert str(todo.get("summary")) == "New_text"
 
 
-# --- update_task's status parameter (reopen path, B) ---
+# --- update_tasks' status parameter (reopen path, B) ---
 
 
-@pytest.mark.parametrize("label", ["open", "in-progress", "completed", "cancelled"])
+@pytest.mark.parametrize("label", ["open", "in-progress", "cancelled"])
 def test_update_task_status_round_trips_through_get_task(service, principal, label):
     calendar = _make_calendar("Personal")
     principal.calendars.return_value = [calendar]
 
-    todo = Todo()
-    todo.add("uid", "abc")
-    todo.add("summary", "Task")
-    todo_obj = MagicMock()
-    todo_obj.icalendar_component = todo
-    calendar.get_todo_by_uid.return_value = todo_obj
+    calendar.get_todo_by_uid.return_value = _todo_obj("abc", title="Task")
 
-    service.update_task("Personal", "abc", mapping.TaskFields(status=label))
+    service.update_tasks("Personal", ["abc"], mapping.TaskFields(status=label))
     result = service.get_task("Personal", "abc")
 
     assert result["status"] == label
+
+
+def test_update_task_status_completed_is_refused_in_favour_of_complete_tasks(service, principal):
+    calendar = _make_calendar("Personal")
+    principal.calendars.return_value = [calendar]
+
+    with pytest.raises(InvalidTaskDataError, match="complete_tasks"):
+        service.update_tasks("Personal", ["abc"], mapping.TaskFields(status="completed"))
+
+    calendar.get_todo_by_uid.assert_not_called()
 
 
 def test_update_task_status_completed_then_open_reopens(service, principal):
@@ -1199,12 +1243,12 @@ def test_update_task_status_completed_then_open_reopens(service, principal):
     todo_obj.icalendar_component = todo
     calendar.get_todo_by_uid.return_value = todo_obj
 
-    service.update_task("Personal", "abc", mapping.TaskFields(status="completed"))
+    service.complete_tasks("Personal", ["abc"])
     completed = service.get_task("Personal", "abc")
     assert completed["status"] == "completed"
     assert completed["progress_percent"] == 100
 
-    service.update_task("Personal", "abc", mapping.TaskFields(status="open"))
+    service.update_tasks("Personal", ["abc"], mapping.TaskFields(status="open"))
     reopened = service.get_task("Personal", "abc")
     assert reopened["status"] == "open"
     assert reopened["progress_percent"] == 0
@@ -1227,11 +1271,10 @@ def test_update_task_status_completed_then_in_work_keeps_task_pending(service, p
     todo_obj.icalendar_component = todo
     calendar.get_todo_by_uid.return_value = todo_obj
 
-    service.update_task("Personal", "abc", mapping.TaskFields(status="completed"))
-    service.update_task("Personal", "abc", mapping.TaskFields(status="in-progress"))
+    service.complete_tasks("Personal", ["abc"])
+    service.update_tasks("Personal", ["abc"], mapping.TaskFields(status="in-progress"))
 
     assert service.get_task("Personal", "abc")["status"] == "in-progress"
-    assert "completed" not in todo
     assert "completed" not in todo
 
 
@@ -1246,12 +1289,12 @@ def test_update_task_status_with_explicit_progress_percent_wins(service, princip
     todo_obj.icalendar_component = todo
     calendar.get_todo_by_uid.return_value = todo_obj
 
-    service.update_task(
-        "Personal", "abc", mapping.TaskFields(status="completed", progress_percent=42)
+    service.update_tasks(
+        "Personal", ["abc"], mapping.TaskFields(status="in-progress", progress_percent=42)
     )
     result = service.get_task("Personal", "abc")
 
-    assert result["status"] == "completed"
+    assert result["status"] == "in-progress"
     assert result["progress_percent"] == 42
 
 
@@ -1267,7 +1310,7 @@ def test_update_task_unknown_status_raises_and_does_not_save(service, principal)
     calendar.get_todo_by_uid.return_value = todo_obj
 
     with pytest.raises(InvalidTaskDataError, match="Unknown status"):
-        service.update_task("Personal", "abc", mapping.TaskFields(status="done"))
+        service.update_tasks("Personal", ["abc"], mapping.TaskFields(status="done"))
     todo_obj.save.assert_not_called()
 
 
@@ -1278,13 +1321,15 @@ def test_create_task_saves_rrule(service, principal):
     calendar = _make_calendar("Personal")
     principal.calendars.return_value = [calendar]
 
-    service.create_task(
+    service.create_tasks(
         "Personal",
-        mapping.TaskFields(
-            title="Take out the trash",
-            start_date="2026-07-20",
-            recurrence="FREQ=WEEKLY;BYDAY=MO",
-        ),
+        [
+            mapping.TaskFields(
+                title="Take out the trash",
+                start_date="2026-07-20",
+                recurrence="FREQ=WEEKLY;BYDAY=MO",
+            )
+        ],
     )
 
     calendar.save_todo.assert_called_once()
@@ -1297,9 +1342,9 @@ def test_create_task_invalid_rrule_raises_and_does_not_save(service, principal):
     principal.calendars.return_value = [calendar]
 
     with pytest.raises(InvalidTaskDataError, match="RRULE"):
-        service.create_task(
+        service.create_tasks(
             "Personal",
-            mapping.TaskFields(title="T", start_date="2026-07-20", recurrence="broken"),
+            [mapping.TaskFields(title="T", start_date="2026-07-20", recurrence="broken")],
         )
     calendar.save_todo.assert_not_called()
 
@@ -1309,7 +1354,10 @@ def test_create_task_rrule_without_anchor_raises_and_does_not_save(service, prin
     principal.calendars.return_value = [calendar]
 
     with pytest.raises(InvalidTaskDataError, match="start_date"):
-        service.create_task("Personal", mapping.TaskFields(title="T", recurrence="FREQ=DAILY"))
+        service.create_tasks(
+            "Personal",
+            [mapping.TaskFields(title="T", recurrence="FREQ=DAILY")],
+        )
     calendar.save_todo.assert_not_called()
 
 
@@ -1327,7 +1375,7 @@ def test_update_task_sets_rrule_on_task_with_existing_anchor(service, principal)
     todo_obj.icalendar_component = todo
     calendar.get_todo_by_uid.return_value = todo_obj
 
-    service.update_task("Personal", "abc", mapping.TaskFields(recurrence="FREQ=WEEKLY"))
+    service.update_tasks("Personal", ["abc"], mapping.TaskFields(recurrence="FREQ=WEEKLY"))
 
     todo_obj.save.assert_called_once()
     assert mapping.parse_vtodo(todo)["recurrence"] == "FREQ=WEEKLY"
@@ -1345,7 +1393,7 @@ def test_update_task_invalid_rrule_raises_and_does_not_save(service, principal):
     calendar.get_todo_by_uid.return_value = todo_obj
 
     with pytest.raises(InvalidTaskDataError, match="RRULE"):
-        service.update_task("Personal", "abc", mapping.TaskFields(recurrence="broken"))
+        service.update_tasks("Personal", ["abc"], mapping.TaskFields(recurrence="broken"))
     todo_obj.save.assert_not_called()
 
 
@@ -1360,7 +1408,7 @@ def test_update_task_rrule_without_any_anchor_raises_and_does_not_save(service, 
     calendar.get_todo_by_uid.return_value = todo_obj
 
     with pytest.raises(InvalidTaskDataError, match="start_date|due_date"):
-        service.update_task("Personal", "abc", mapping.TaskFields(recurrence="FREQ=DAILY"))
+        service.update_tasks("Personal", ["abc"], mapping.TaskFields(recurrence="FREQ=DAILY"))
     todo_obj.save.assert_not_called()
 
 
@@ -1376,16 +1424,13 @@ def test_update_task_clears_recurrence(service, principal):
     todo_obj.icalendar_component = todo
     calendar.get_todo_by_uid.return_value = todo_obj
 
-    service.update_task("Personal", "abc", mapping.TaskFields(clear=("recurrence",)))
+    service.update_tasks("Personal", ["abc"], mapping.TaskFields(clear=("recurrence",)))
 
     todo_obj.save.assert_called_once()
     assert mapping.parse_vtodo(todo)["recurrence"] is None
 
 
-def test_complete_task_leaves_rrule_intact(service, principal):
-    """Pins the observed behaviour documented in docs/tools.md: complete_task
-    only sets STATUS/PERCENT-COMPLETE/COMPLETED - it does not roll a
-    recurring task's series forward to a next occurrence."""
+def test_complete_task_keeps_the_rrule_and_moves_the_series_on(service, principal):
     calendar = _make_calendar("Personal")
     principal.calendars.return_value = [calendar]
 
@@ -1397,11 +1442,13 @@ def test_complete_task_leaves_rrule_intact(service, principal):
     todo_obj.icalendar_component = todo
     calendar.get_todo_by_uid.return_value = todo_obj
 
-    service.complete_task("Personal", "abc")
+    result = service.complete_tasks("Personal", ["abc"])
 
     parsed = mapping.parse_vtodo(todo)
-    assert parsed["status"] == "completed"
+    assert parsed["status"] == "open"
     assert parsed["recurrence"] == "FREQ=DAILY"
+    assert parsed["due_date"] == "2026-07-21"
+    assert [t["due_date"] for t in result["tasks"]] == ["2026-07-21"]
 
 
 def test_get_task_returns_parsed_task(service, principal):
@@ -1448,22 +1495,28 @@ def test_complete_task_marks_completed(service, principal):
     todo_obj.icalendar_component = todo
     calendar.get_todo_by_uid.return_value = todo_obj
 
-    service.complete_task("Personal", "abc")
+    result = service.complete_tasks("Personal", ["abc"])
 
     todo_obj.save.assert_called_once()
     assert str(todo.get("status")) == "COMPLETED"
     assert str(todo.get("percent-complete")) == "100"
+    assert [t["status"] for t in result["tasks"]] == ["completed"]
+    assert result["tasks"][0]["completed_date"] is not None
+    calendar.save_todo.assert_not_called()
 
 
 def test_delete_task_calls_delete(service, principal):
     calendar = _make_calendar("Personal")
     principal.calendars.return_value = [calendar]
-    todo_obj = MagicMock()
+    todo_obj = _todo_obj("abc", title="Buy milk")
     calendar.get_todo_by_uid.return_value = todo_obj
 
-    service.delete_task("Personal", "abc")
+    result = service.delete_tasks("Personal", ["abc"])
 
     service._client.delete.assert_called_once_with(str(todo_obj.url))
+    assert [(t["uid"], t["title"], t["list"]) for t in result["tasks"]] == [
+        ("abc", "Buy milk", "Personal")
+    ]
 
 
 def test_authorization_error_translated(service, mock_dav_client):
@@ -1710,7 +1763,10 @@ def test_create_task_list_not_found_raises(service, principal):
     calendar.save_todo.side_effect = caldav_error.NotFoundError("no such list")
 
     with pytest.raises(TaskListNotFoundError):
-        service.create_task("Personal", mapping.TaskFields(title="x"))
+        service.create_tasks(
+            "Personal",
+            [mapping.TaskFields(title="x")],
+        )
 
 
 def test_create_task_translates_generic_exception_from_op(service, principal):
@@ -1719,7 +1775,10 @@ def test_create_task_translates_generic_exception_from_op(service, principal):
     calendar.save_todo.side_effect = RuntimeError("boom")
 
     with pytest.raises(TaskMcpError):
-        service.create_task("Personal", mapping.TaskFields(title="x"))
+        service.create_tasks(
+            "Personal",
+            [mapping.TaskFields(title="x")],
+        )
 
 
 def test_update_task_translates_generic_exception_from_op(service, principal):
@@ -1728,7 +1787,7 @@ def test_update_task_translates_generic_exception_from_op(service, principal):
     calendar.get_todo_by_uid.side_effect = RuntimeError("boom")
 
     with pytest.raises(TaskMcpError):
-        service.update_task("Personal", "abc", mapping.TaskFields(title="x"))
+        service.update_tasks("Personal", ["abc"], mapping.TaskFields(title="x"))
 
 
 def test_get_task_translates_generic_exception_from_op(service, principal):
@@ -1746,7 +1805,7 @@ def test_complete_task_not_found_raises(service, principal):
     calendar.get_todo_by_uid.side_effect = caldav_error.NotFoundError("no such task")
 
     with pytest.raises(TaskNotFoundError):
-        service.complete_task("Personal", "missing-uid")
+        service.complete_tasks("Personal", ["missing-uid"])
 
 
 def test_complete_task_translates_generic_exception_from_op(service, principal):
@@ -1755,7 +1814,7 @@ def test_complete_task_translates_generic_exception_from_op(service, principal):
     calendar.get_todo_by_uid.side_effect = RuntimeError("boom")
 
     with pytest.raises(TaskMcpError):
-        service.complete_task("Personal", "abc")
+        service.complete_tasks("Personal", ["abc"])
 
 
 def test_delete_task_not_found_raises(service, principal):
@@ -1764,7 +1823,7 @@ def test_delete_task_not_found_raises(service, principal):
     calendar.get_todo_by_uid.side_effect = caldav_error.NotFoundError("no such task")
 
     with pytest.raises(TaskNotFoundError):
-        service.delete_task("Personal", "missing-uid")
+        service.delete_tasks("Personal", ["missing-uid"])
 
 
 def test_delete_task_translates_generic_exception_from_op(service, principal):
@@ -1773,7 +1832,7 @@ def test_delete_task_translates_generic_exception_from_op(service, principal):
     calendar.get_todo_by_uid.side_effect = RuntimeError("boom")
 
     with pytest.raises(TaskMcpError):
-        service.delete_task("Personal", "abc")
+        service.delete_tasks("Personal", ["abc"])
 
 
 def test_resolve_calendar_reraises_task_mcp_error_from_get_principal(service, mock_dav_client):
@@ -1791,12 +1850,12 @@ def test_resolve_calendar_reraises_task_mcp_error_from_get_principal(service, mo
 @pytest.mark.parametrize(
     "call",
     [
-        lambda service: service.create_task("Personal", mapping.TaskFields(title="x")),
-        lambda service: service.update_task("Personal", "abc", mapping.TaskFields(title="x")),
-        lambda service: service.complete_task("Personal", "abc"),
-        lambda service: service.delete_task("Personal", "abc"),
+        lambda service: service.create_tasks("Personal", [mapping.TaskFields(title="x")]),
+        lambda service: service.update_tasks("Personal", ["abc"], mapping.TaskFields(title="x")),
+        lambda service: service.complete_tasks("Personal", ["abc"]),
+        lambda service: service.delete_tasks("Personal", ["abc"]),
     ],
-    ids=["create_task", "update_task", "complete_task", "delete_task"],
+    ids=["create_tasks", "update_tasks", "complete_tasks", "delete_tasks"],
 )
 def test_ambiguous_list_name_reraises_as_task_mcp_error(service, principal, call):
     # Each mutating method's own `except TaskMcpError: raise` branch: the
@@ -1860,9 +1919,7 @@ def test_list_task_lists_excludes_event_only_calendars(service, principal):
 
     result = service.list_task_lists()
 
-    assert result == [
-        {"name": "Private", "url": "https://cloud.example.com/dav/private/", "read_only": None}
-    ]
+    assert result == [{"name": "Private", "read_only": None}]
 
 
 def test_task_resolution_skips_event_calendar_with_same_name(service, principal):
@@ -1906,7 +1963,7 @@ def test_mixed_component_calendar_is_reachable_from_both_sides(service, principa
 # --- list_calendars ---
 
 
-def test_list_calendars_returns_color_and_components(service, principal):
+def test_list_calendars_returns_color_and_skips_task_lists(service, principal):
     event_cal = _make_calendar(
         "Events", "https://cloud.example.com/dav/events/", components=["VEVENT"]
     )
@@ -1918,15 +1975,7 @@ def test_list_calendars_returns_color_and_components(service, principal):
 
     result = service.list_calendars()
 
-    assert result == [
-        {
-            "name": "Events",
-            "url": "https://cloud.example.com/dav/events/",
-            "color": "#00679e",
-            "components": ["VEVENT"],
-            "read_only": None,
-        }
-    ]
+    assert result == [{"name": "Events", "color": "#00679e", "read_only": None}]
 
 
 def test_list_calendars_survives_color_propfind_failure(service, principal):
@@ -1953,11 +2002,7 @@ def test_create_calendar_passes_vevent_component_set(service, principal):
     principal.make_calendar.assert_called_once_with(
         name="Events", cal_id="events", supported_calendar_component_set=["VEVENT"]
     )
-    assert result == {
-        "name": "Events",
-        "url": "https://cloud.example.com/dav/events/",
-        "color": None,
-    }
+    assert result == {"name": "Events"}
 
 
 def test_create_calendar_sets_color(service, principal):
@@ -2017,16 +2062,16 @@ def test_update_calendar_renames_and_recolors(service, principal):
     )
     principal.calendars.return_value = [event_cal]
 
-    result = service.update_calendar("Events", new_display_name="Work", color="#00679e")
+    result = service.update_calendar("Events", new_name="Work", color="#00679e")
 
     event_cal.set_properties.assert_called_once()
     (props,), _ = event_cal.set_properties.call_args
     assert len(props) == 2
-    assert result["name"] == "Work"
+    assert result == {"name": "Work", "color": "#00679e"}
 
 
 def test_update_calendar_requires_something_to_update(service):
-    with pytest.raises(InvalidEventDataError, match="Nothing to update"):
+    with pytest.raises(InvalidEventDataError, match="Nothing to change"):
         service.update_calendar("Events")
 
 
@@ -2037,28 +2082,34 @@ def test_update_calendar_name_conflict(service, principal):
     ]
 
     with pytest.raises(CalendarAlreadyExistsError):
-        service.update_calendar("Events", new_display_name="Work")
+        service.update_calendar("Events", new_name="Work")
 
 
 # --- event CRUD ---
 
 
-def test_create_event_requires_title_and_start(service):
+def test_create_event_requires_title_and_start(service, principal):
+    event_cal = _make_calendar("Events", components=["VEVENT"])
+    principal.calendars.return_value = [event_cal]
+
     with pytest.raises(InvalidEventDataError, match="title"):
-        service.create_event("Events", event_mapping.EventFields(start="2026-07-20T14:00:00"))
+        service.create_events("Events", [event_mapping.EventFields(start="2026-07-20T14:00:00")])
     with pytest.raises(InvalidEventDataError, match="start"):
-        service.create_event("Events", event_mapping.EventFields(title="Meeting"))
+        service.create_events("Events", [event_mapping.EventFields(title="Meeting")])
+    event_cal.save_event.assert_not_called()
 
 
 def test_create_event_saves_serialized_vevent(service, principal):
     event_cal = _make_calendar("Events", components=["VEVENT"])
     principal.calendars.return_value = [event_cal]
 
-    uid = service.create_event(
+    result = service.create_events(
         "Events",
-        event_mapping.EventFields(
-            title="Meeting", start="2026-07-20T14:00:00", end="2026-07-20T15:00:00"
-        ),
+        [
+            event_mapping.EventFields(
+                title="Meeting", start="2026-07-20T14:00:00", end="2026-07-20T15:00:00"
+            )
+        ],
     )
 
     event_cal.save_event.assert_called_once()
@@ -2066,16 +2117,18 @@ def test_create_event_saves_serialized_vevent(service, principal):
     ical_text = kwargs["ical"]
     assert "BEGIN:VEVENT" in ical_text
     assert "SUMMARY:Meeting" in ical_text
-    assert uid in ical_text
+    [row] = result["events"]
+    assert (row["title"], row["calendar"]) == ("Meeting", "Events")
+    assert f"UID:{row['uid']}" in ical_text
 
 
 def test_create_event_with_explicit_offset_has_no_vtimezone(service, principal):
     event_cal = _make_calendar("Events", components=["VEVENT"])
     principal.calendars.return_value = [event_cal]
 
-    service.create_event(
+    service.create_events(
         "Events",
-        event_mapping.EventFields(title="Meeting", start="2026-07-20T14:00:00+00:00"),
+        [event_mapping.EventFields(title="Meeting", start="2026-07-20T14:00:00+00:00")],
     )
 
     _, kwargs = event_cal.save_event.call_args
@@ -2092,9 +2145,9 @@ def test_create_event_with_naive_start_adds_default_zone_vtimezone(service, prin
     event_cal = _make_calendar("Events", components=["VEVENT"])
     principal.calendars.return_value = [event_cal]
 
-    service.create_event(
+    service.create_events(
         "Events",
-        event_mapping.EventFields(title="Meeting", start="2026-07-20T14:00:00"),
+        [event_mapping.EventFields(title="Meeting", start="2026-07-20T14:00:00")],
     )
 
     _, kwargs = event_cal.save_event.call_args
@@ -2118,9 +2171,9 @@ def test_create_event_with_utc_default_timezone_writes_plain_z_and_no_vtimezone(
     event_cal = _make_calendar("Events", components=["VEVENT"])
     principal.calendars.return_value = [event_cal]
 
-    service.create_event(
+    service.create_events(
         "Events",
-        event_mapping.EventFields(title="Meeting", start="2026-07-20T14:00:00"),
+        [event_mapping.EventFields(title="Meeting", start="2026-07-20T14:00:00")],
     )
 
     _, kwargs = event_cal.save_event.call_args
@@ -2136,13 +2189,15 @@ def test_create_event_with_named_zone_adds_matching_vtimezone(service, principal
     event_cal = _make_calendar("Events", components=["VEVENT"])
     principal.calendars.return_value = [event_cal]
 
-    service.create_event(
+    service.create_events(
         "Events",
-        event_mapping.EventFields(
-            title="Meeting",
-            start="2026-07-20T09:00:00 Europe/Berlin",
-            end="2026-07-20T10:00:00 Europe/Berlin",
-        ),
+        [
+            event_mapping.EventFields(
+                title="Meeting",
+                start="2026-07-20T09:00:00 Europe/Berlin",
+                end="2026-07-20T10:00:00 Europe/Berlin",
+            )
+        ],
     )
 
     _, kwargs = event_cal.save_event.call_args
@@ -2165,13 +2220,15 @@ def test_attached_vtimezone_rules_reach_well_past_2038(service, principal):
     event_cal = _make_calendar("Events", components=["VEVENT"])
     principal.calendars.return_value = [event_cal]
 
-    service.create_event(
+    service.create_events(
         "Events",
-        event_mapping.EventFields(
-            title="Standup",
-            start="2026-07-20T09:00:00 Europe/Berlin",
-            recurrence="FREQ=WEEKLY",
-        ),
+        [
+            event_mapping.EventFields(
+                title="Standup",
+                start="2026-07-20T09:00:00 Europe/Berlin",
+                recurrence="FREQ=WEEKLY",
+            )
+        ],
     )
 
     ical_text = event_cal.save_event.call_args[1]["ical"]
@@ -2208,7 +2265,7 @@ def test_update_event_applies_fields_and_saves(service, principal):
     event_cal.event_by_uid.return_value = event_obj
     principal.calendars.return_value = [event_cal]
 
-    service.update_event("Events", "event-1", event_mapping.EventFields(location="Office"))
+    service.update_events("Events", ["event-1"], event_mapping.EventFields(location="Office"))
 
     assert str(component["location"]) == "Office"
     event_obj.save.assert_called_once_with()
@@ -2224,9 +2281,9 @@ def test_update_event_with_named_zone_adds_matching_vtimezone(service, principal
     event_cal.event_by_uid.return_value = event_obj
     principal.calendars.return_value = [event_cal]
 
-    service.update_event(
+    service.update_events(
         "Events",
-        "event-1",
+        ["event-1"],
         event_mapping.EventFields(start="2026-07-20T09:00:00 Europe/Berlin"),
     )
 
@@ -2247,9 +2304,9 @@ def test_update_event_dedupes_existing_vtimezone(service, principal):
     event_cal.event_by_uid.return_value = event_obj
     principal.calendars.return_value = [event_cal]
 
-    service.update_event(
+    service.update_events(
         "Events",
-        "event-1",
+        ["event-1"],
         event_mapping.EventFields(start="2026-07-20T09:00:00 Europe/Berlin"),
     )
 
@@ -2263,7 +2320,7 @@ def test_delete_event_deletes(service, principal):
     event_cal.event_by_uid.return_value = event_obj
     principal.calendars.return_value = [event_cal]
 
-    service.delete_event("Events", "event-1")
+    service.delete_events("Events", ["event-1"])
 
     service._client.delete.assert_called_once_with(str(event_obj.url))
 
@@ -2272,8 +2329,8 @@ def test_delete_event_deletes(service, principal):
 
 
 def test_update_events_all_succeed(service, principal):
-    obj1 = _make_event_obj()
-    obj2 = _make_event_obj()
+    obj1 = _make_event_obj(_make_vevent("u1"))
+    obj2 = _make_event_obj(_make_vevent("u2"))
     event_cal = _make_calendar("Events", components=["VEVENT"])
     event_cal.event_by_uid.side_effect = lambda uid: obj1 if uid == "u1" else obj2
     principal.calendars.return_value = [event_cal]
@@ -2284,21 +2341,14 @@ def test_update_events_all_succeed(service, principal):
         event_mapping.EventFields(location="Office"),
     )
 
-    assert res == {
-        "calendar_name": "Events",
-        "succeeded": 2,
-        "failed": 0,
-        "results": [
-            {"uid": "u1", "status": "ok"},
-            {"uid": "u2", "status": "ok"},
-        ],
-    }
+    assert list(res) == ["events"]
+    assert [(e["location"], e["calendar"]) for e in res["events"]] == [("Office", "Events")] * 2
     assert obj1.save.called
     assert obj2.save.called
 
 
 def _make_series(uid: str, hour: int, byday: str = "MO") -> Event:
-    """A weekly VEVENT in Europe/Berlin, the shape change_exdates is built for."""
+    """A weekly VEVENT in Europe/Berlin, the shape exception dates are built for."""
     event = Event()
     event.add("uid", uid)
     event.add("summary", "Series")
@@ -2307,7 +2357,7 @@ def _make_series(uid: str, hour: int, byday: str = "MO") -> Event:
     return event
 
 
-def test_change_exdates_cancels_one_day_across_series_with_different_times(service, principal):
+def test_exception_dates_cancel_one_day_across_series_with_different_times(service, principal):
     # The workflow this exists for: one sick day, several series, none of
     # which the caller had to read first.
     early, late = _make_series("u1", 8), _make_series("u2", 13)
@@ -2316,69 +2366,55 @@ def test_change_exdates_cancels_one_day_across_series_with_different_times(servi
     event_cal.event_by_uid.side_effect = lambda uid: objs[uid]
     principal.calendars.return_value = [event_cal]
 
-    res = service.change_exdates("Events", ["u1", "u2"], add=["2026-07-27"])
+    res = service.update_events(
+        "Events", ["u1", "u2"], event_mapping.EventFields(add_exception_dates=["2026-07-27"])
+    )
 
-    assert res["succeeded"] == 2
-    assert res["results"] == [
-        {"uid": "u1", "status": "ok", "added": 1, "removed": 0, "total": 1, "skipped": []},
-        {"uid": "u2", "status": "ok", "added": 1, "removed": 0, "total": 1, "skipped": []},
-    ]
+    assert list(res) == ["events"]
+    assert [e["uid"] for e in res["events"]] == ["u1", "u2"]
     assert event_mapping.parse_vevent(early)["exception_dates"] == ["2026-07-27T08:00:00+02:00"]
     assert event_mapping.parse_vevent(late)["exception_dates"] == ["2026-07-27T13:00:00+02:00"]
     assert objs["u1"].save.called and objs["u2"].save.called
 
 
-def test_change_exdates_keeps_what_a_series_already_skips(service, principal):
+def test_exception_dates_keep_what_a_series_already_skips(service, principal):
     series = _make_series("u1", 8)
     series.add("exdate", datetime(2026, 8, 3, 8, 0, tzinfo=ZoneInfo("Europe/Berlin")))
     event_cal = _make_calendar("Events", components=["VEVENT"])
     event_cal.event_by_uid.return_value = _make_event_obj(series)
     principal.calendars.return_value = [event_cal]
 
-    res = service.change_exdates("Events", ["u1"], add=["2026-07-27"])
+    res = service.update_events(
+        "Events", ["u1"], event_mapping.EventFields(add_exception_dates=["2026-07-27"])
+    )
 
-    assert res["results"][0]["total"] == 2
+    assert len(res["events"][0]["exception_dates"]) == 2
     assert event_mapping.parse_vevent(series)["exception_dates"] == [
         "2026-07-27T08:00:00+02:00",
         "2026-08-03T08:00:00+02:00",
     ]
 
 
-def test_change_exdates_reports_a_series_that_does_not_run_that_day(service, principal):
+def test_exception_dates_fail_only_the_series_that_does_not_run_that_day(service, principal):
     monday, tuesday = _make_series("u1", 8), _make_series("u2", 8, byday="TU")
     objs = {"u1": _make_event_obj(monday), "u2": _make_event_obj(tuesday)}
     event_cal = _make_calendar("Events", components=["VEVENT"])
     event_cal.event_by_uid.side_effect = lambda uid: objs[uid]
     principal.calendars.return_value = [event_cal]
 
-    res = service.change_exdates("Events", ["u1", "u2"], add=["2026-07-27"])
+    res = service.update_events(
+        "Events", ["u1", "u2"], event_mapping.EventFields(add_exception_dates=["2026-07-27"])
+    )
 
-    # Both count as successes - the Tuesday series simply has nothing that day.
-    assert res["succeeded"] == 2
-    assert res["results"][0]["added"] == 1
-    assert res["results"][1]["added"] == 0
-    assert res["results"][1]["skipped"][0]["value"] == "2026-07-27"
+    assert [e["uid"] for e in res["events"]] == ["u1"]
+    [failure] = res["failed"]
+    assert failure["uid"] == "u2"
+    assert "No exception date was changed" in failure["error"]
+    assert "2026-07-27" in failure["error"]
     assert not objs["u2"].save.called  # nothing changed, so nothing written
 
 
-def test_change_exdates_strict_mode_fails_only_the_mismatched_series(service, principal):
-    monday, tuesday = _make_series("u1", 8), _make_series("u2", 8, byday="TU")
-    objs = {"u1": _make_event_obj(monday), "u2": _make_event_obj(tuesday)}
-    event_cal = _make_calendar("Events", components=["VEVENT"])
-    event_cal.event_by_uid.side_effect = lambda uid: objs[uid]
-    principal.calendars.return_value = [event_cal]
-
-    res = service.change_exdates(
-        "Events", ["u1", "u2"], add=["2026-07-27"], ignore_non_occurrences=False
-    )
-
-    assert (res["succeeded"], res["failed"]) == (1, 1)
-    assert res["results"][1]["status"] == "error"
-    assert "2026-07-27" in res["results"][1]["error"]
-    assert not objs["u2"].save.called
-
-
-def test_change_exdates_removes_and_leaves_the_rest(service, principal):
+def test_exception_dates_remove_and_leaves_the_rest(service, principal):
     series = _make_series("u1", 8)
     series.add(
         "exdate",
@@ -2391,20 +2427,23 @@ def test_change_exdates_removes_and_leaves_the_rest(service, principal):
     event_cal.event_by_uid.return_value = _make_event_obj(series)
     principal.calendars.return_value = [event_cal]
 
-    res = service.change_exdates("Events", ["u1"], remove=["2026-07-27"])
+    service.update_events(
+        "Events", ["u1"], event_mapping.EventFields(remove_exception_dates=["2026-07-27"])
+    )
 
-    assert res["results"][0]["removed"] == 1
     assert event_mapping.parse_vevent(series)["exception_dates"] == ["2026-08-03T08:00:00+02:00"]
 
 
-def test_change_exdates_without_dates_is_rejected(service, principal):
-    principal.calendars.return_value = [_make_calendar("Events", components=["VEVENT"])]
+def test_exception_dates_without_dates_are_rejected(service, principal):
+    event_cal = _make_calendar("Events", components=["VEVENT"])
+    principal.calendars.return_value = [event_cal]
 
-    with pytest.raises(InvalidEventDataError, match="at least one exception date"):
-        service.change_exdates("Events", ["u1"])
+    with pytest.raises(InvalidEventDataError, match="Nothing to change"):
+        service.update_events("Events", ["u1"], event_mapping.EventFields(add_exception_dates=None))
+    event_cal.event_by_uid.assert_not_called()
 
 
-def test_change_exdates_reports_an_unknown_uid(service, principal):
+def test_exception_dates_report_an_unknown_uid(service, principal):
     series = _make_series("u1", 8)
     event_cal = _make_calendar("Events", components=["VEVENT"])
 
@@ -2416,19 +2455,17 @@ def test_change_exdates_reports_an_unknown_uid(service, principal):
     event_cal.event_by_uid.side_effect = side_effect
     principal.calendars.return_value = [event_cal]
 
-    res = service.change_exdates("Events", ["u1", "u2"], add=["2026-07-27"])
+    res = service.update_events(
+        "Events", ["u1", "u2"], event_mapping.EventFields(add_exception_dates=["2026-07-27"])
+    )
 
-    assert (res["succeeded"], res["failed"]) == (1, 1)
-    assert res["results"][1] == {
-        "uid": "u2",
-        "status": "error",
-        "error": "Event 'u2' was not found.",
-    }
+    assert [e["uid"] for e in res["events"]] == ["u1"]
+    assert res["failed"] == [{"uid": "u2", "error": "Event 'u2' was not found."}]
 
 
 def test_update_events_partial_failure_unknown_uid(service, principal):
-    obj1 = _make_event_obj()
-    obj3 = _make_event_obj()
+    obj1 = _make_event_obj(_make_vevent("u1"))
+    obj3 = _make_event_obj(_make_vevent("u3"))
     event_cal = _make_calendar("Events", components=["VEVENT"])
 
     def side_effect(uid):
@@ -2445,21 +2482,13 @@ def test_update_events_partial_failure_unknown_uid(service, principal):
         event_mapping.EventFields(location="Office"),
     )
 
-    assert res == {
-        "calendar_name": "Events",
-        "succeeded": 2,
-        "failed": 1,
-        "results": [
-            {"uid": "u1", "status": "ok"},
-            {"uid": "u2", "status": "error", "error": "Event 'u2' was not found."},
-            {"uid": "u3", "status": "ok"},
-        ],
-    }
+    assert [e["uid"] for e in res["events"]] == ["u1", "u3"]
+    assert res["failed"] == [{"uid": "u2", "error": "Event 'u2' was not found."}]
 
 
 def test_update_events_deduplication(service, principal):
-    obj1 = _make_event_obj()
-    obj2 = _make_event_obj()
+    obj1 = _make_event_obj(_make_vevent("u1"))
+    obj2 = _make_event_obj(_make_vevent("u2"))
     event_cal = _make_calendar("Events", components=["VEVENT"])
     event_cal.event_by_uid.side_effect = lambda uid: obj1 if uid == "u1" else obj2
     principal.calendars.return_value = [event_cal]
@@ -2470,11 +2499,9 @@ def test_update_events_deduplication(service, principal):
         event_mapping.EventFields(location="Office"),
     )
 
-    assert res["succeeded"] == 2
-    assert res["results"] == [
-        {"uid": "u1", "status": "ok"},
-        {"uid": "u2", "status": "ok"},
-    ]
+    assert [e["uid"] for e in res["events"]] == ["u1", "u2"]
+    assert "failed" not in res
+    assert obj1.save.call_count == 1
 
 
 def test_update_events_empty_uids_rejected(service):
@@ -2484,7 +2511,7 @@ def test_update_events_empty_uids_rejected(service):
 
 def test_update_events_over_200_uids_rejected(service):
     uids = [f"u-{i}" for i in range(201)]
-    with pytest.raises(InvalidEventDataError, match="at most 200 event UIDs"):
+    with pytest.raises(InvalidEventDataError, match="at most 200 events, got 201"):
         service.update_events("Events", uids, event_mapping.EventFields(location="Office"))
 
 
@@ -2520,7 +2547,7 @@ def test_update_events_empty_patch_rejected(service, principal):
     event_cal = _make_calendar("Events", components=["VEVENT"])
     principal.calendars.return_value = [event_cal]
 
-    with pytest.raises(InvalidEventDataError, match="No fields to update given"):
+    with pytest.raises(InvalidEventDataError, match="Nothing to change"):
         service.update_events("Events", ["u1"], event_mapping.EventFields())
 
     event_cal.event_by_uid.assert_not_called()
@@ -2536,29 +2563,25 @@ def test_update_events_auth_failure_propagates(service, principal):
 
 
 def test_delete_events_all_succeed(service, principal):
-    obj1 = _make_event_obj()
-    obj2 = _make_event_obj()
+    obj1 = _make_event_obj(_make_vevent("u1"))
+    obj2 = _make_event_obj(_make_vevent("u2"))
     event_cal = _make_calendar("Events", components=["VEVENT"])
     event_cal.event_by_uid.side_effect = lambda uid: obj1 if uid == "u1" else obj2
     principal.calendars.return_value = [event_cal]
 
     res = service.delete_events("Events", ["u1", "u2"])
 
-    assert res == {
-        "calendar_name": "Events",
-        "succeeded": 2,
-        "failed": 0,
-        "results": [
-            {"uid": "u1", "status": "ok"},
-            {"uid": "u2", "status": "ok"},
-        ],
-    }
+    assert list(res) == ["events"]
+    assert [(e["uid"], e["calendar"]) for e in res["events"]] == [
+        ("u1", "Events"),
+        ("u2", "Events"),
+    ]
     service._client.delete.assert_any_call(str(obj1.url))
     service._client.delete.assert_any_call(str(obj2.url))
 
 
 def test_delete_events_partial_failure(service, principal):
-    obj1 = _make_event_obj()
+    obj1 = _make_event_obj(_make_vevent("u1"))
     event_cal = _make_calendar("Events", components=["VEVENT"])
 
     def side_effect(uid):
@@ -2571,28 +2594,21 @@ def test_delete_events_partial_failure(service, principal):
 
     res = service.delete_events("Events", ["u1", "u2"])
 
-    assert res == {
-        "calendar_name": "Events",
-        "succeeded": 1,
-        "failed": 1,
-        "results": [
-            {"uid": "u1", "status": "ok"},
-            {"uid": "u2", "status": "error", "error": "Event 'u2' was not found."},
-        ],
-    }
+    assert [e["uid"] for e in res["events"]] == ["u1"]
+    assert res["failed"] == [{"uid": "u2", "error": "Event 'u2' was not found."}]
     service._client.delete.assert_called_once_with(str(obj1.url))
 
 
 def test_delete_events_deduplication(service, principal):
-    obj1 = _make_event_obj()
+    obj1 = _make_event_obj(_make_vevent("u1"))
     event_cal = _make_calendar("Events", components=["VEVENT"])
     event_cal.event_by_uid.return_value = obj1
     principal.calendars.return_value = [event_cal]
 
     res = service.delete_events("Events", ["u1", "u1", "u1"])
 
-    assert res["succeeded"] == 1
-    assert len(res["results"]) == 1
+    assert [e["uid"] for e in res["events"]] == ["u1"]
+    assert "failed" not in res
     service._client.delete.assert_called_once_with(str(obj1.url))
 
 
@@ -2603,22 +2619,30 @@ def test_delete_events_empty_uids_rejected(service):
 
 def test_delete_events_over_200_uids_rejected(service):
     uids = [f"u-{i}" for i in range(201)]
-    with pytest.raises(InvalidEventDataError, match="at most 200 event UIDs"):
+    with pytest.raises(InvalidEventDataError, match="at most 200 events, got 201"):
         service.delete_events("Events", uids)
 
 
 def test_update_events_conflict_recorded_per_uid(service, principal):
-    obj1 = _make_event_obj()
+    obj1 = _make_event_obj(_make_vevent("u1"))
+    obj2 = _make_event_obj(_make_vevent("u2"))
     event_cal = _make_calendar("Events", components=["VEVENT"])
     obj1.save.side_effect = caldav_error.ETagMismatchError()
-    event_cal.event_by_uid.return_value = obj1
+    event_cal.event_by_uid.side_effect = lambda uid: obj1 if uid == "u1" else obj2
     principal.calendars.return_value = [event_cal]
 
-    res = service.update_events("Events", ["u1"], event_mapping.EventFields(location="Office"))
+    res = service.update_events(
+        "Events", ["u1", "u2"], event_mapping.EventFields(location="Office")
+    )
 
-    assert res["failed"] == 1
-    assert res["results"][0]["status"] == "error"
-    assert "conflicting edit" in res["results"][0]["error"].lower()
+    assert [e["uid"] for e in res["events"]] == ["u2"]
+    [failure] = res["failed"]
+    assert failure["uid"] == "u1"
+    assert "modified by another client" in failure["error"]
+
+    # A single event raises the conflict itself.
+    with pytest.raises(TaskConflictError, match="modified by another client"):
+        service.update_events("Events", ["u1"], event_mapping.EventFields(location="Office"))
 
 
 def test_delete_events_stops_when_the_server_refuses_a_delete(service, principal):
@@ -2634,7 +2658,7 @@ def test_delete_events_stops_when_the_server_refuses_a_delete(service, principal
     event_cal.event_by_uid.side_effect = lambda uid: obj1 if uid == "u1" else obj2
     principal.calendars.return_value = [event_cal]
 
-    with pytest.raises(TaskMcpError):
+    with pytest.raises(TaskMcpError, match="Stopped at event 'u1': 0 of 2 were done"):
         service.delete_events("Events", ["u1", "u2"])
 
     assert_not_deleted(service, obj2)
@@ -2729,7 +2753,7 @@ def test_link_task_to_event_missing_task_raises_before_touching_event(service, p
     event_cal.event_by_uid.assert_not_called()
 
 
-# --- list_events_for_task ---
+# --- list_events(linked_task=...) ---
 
 
 def _make_related_vevent(uid: str, task_uid: str | None, reltype: str = "PARENT") -> Event:
@@ -2739,7 +2763,7 @@ def _make_related_vevent(uid: str, task_uid: str | None, reltype: str = "PARENT"
     return event
 
 
-def test_list_events_for_task_returns_only_linked_events(service, principal):
+def test_list_events_linked_task_returns_only_linked_events(service, principal):
     todo_cal = _make_calendar("Private", components=["VTODO"])
     event_cal = _make_calendar("Events", components=["VEVENT"])
     linked = _make_event_obj(_make_related_vevent("event-linked", "task-1"))
@@ -2747,15 +2771,15 @@ def test_list_events_for_task_returns_only_linked_events(service, principal):
     event_cal.events.return_value = [linked, unlinked]
     principal.calendars.return_value = [todo_cal, event_cal]
 
-    result = service.list_events_for_task("Private", "task-1")
+    result = service.list_events(linked_task="task-1")
 
-    todo_cal.get_todo_by_uid.assert_called_once_with("task-1")
+    todo_cal.get_todo_by_uid.assert_not_called()
     assert [e["uid"] for e in result] == ["event-linked"]
     assert result[0]["linked_tasks"] == [{"uid": "task-1", "relation": "time_block"}]
-    assert result[0]["calendar_name"] == "Events"
+    assert result[0]["calendar"] == "Events"
 
 
-def test_list_events_for_task_matches_any_reltype(service, principal):
+def test_list_events_linked_task_matches_any_reltype(service, principal):
     todo_cal = _make_calendar("Private", components=["VTODO"])
     event_cal = _make_calendar("Events", components=["VEVENT"])
     event_cal.events.return_value = [
@@ -2763,24 +2787,22 @@ def test_list_events_for_task_matches_any_reltype(service, principal):
     ]
     principal.calendars.return_value = [todo_cal, event_cal]
 
-    result = service.list_events_for_task("Private", "task-1")
+    result = service.list_events(linked_task="task-1")
 
     assert [e["uid"] for e in result] == ["event-1"]
     assert result[0]["linked_tasks"] == [{"uid": "task-1", "relation": "prerequisite"}]
 
 
-def test_list_events_for_task_missing_task_raises(service, principal):
-    todo_cal = _make_calendar("Private", components=["VTODO"])
-    todo_cal.get_todo_by_uid.side_effect = caldav_error.NotFoundError("nope")
+def test_list_events_linked_task_without_events_is_an_empty_result(service, principal):
+    """The link lives on the event, so the task itself is never looked up."""
     event_cal = _make_calendar("Events", components=["VEVENT"])
-    principal.calendars.return_value = [todo_cal, event_cal]
+    event_cal.events.return_value = [_make_event_obj(_make_related_vevent("e1", "task-1"))]
+    principal.calendars.return_value = [event_cal]
 
-    with pytest.raises(TaskNotFoundError):
-        service.list_events_for_task("Private", "missing")
-    event_cal.events.assert_not_called()
+    assert service.list_events(linked_task="missing") == []
 
 
-def test_list_events_for_task_searches_only_named_calendars(service, principal):
+def test_list_events_linked_task_searches_only_named_calendars(service, principal):
     todo_cal = _make_calendar("Private", components=["VTODO"])
     cal1 = _make_calendar("Work", "https://cloud.example.com/dav/a/", components=["VEVENT"])
     cal2 = _make_calendar(
@@ -2790,21 +2812,21 @@ def test_list_events_for_task_searches_only_named_calendars(service, principal):
     cal2.events.return_value = [_make_event_obj(_make_related_vevent("e2", "task-1"))]
     principal.calendars.return_value = [todo_cal, cal1, cal2]
 
-    result = service.list_events_for_task("Private", "task-1", calendar_names=["Work"])
+    result = service.list_events(calendar_names=["Work"], linked_task="task-1")
 
     assert [e["uid"] for e in result] == ["e1"]
     cal2.events.assert_not_called()
 
 
-def test_list_events_for_task_unknown_calendar_raises(service, principal):
+def test_list_events_linked_task_unknown_calendar_raises(service, principal):
     todo_cal = _make_calendar("Private", components=["VTODO"])
     principal.calendars.return_value = [todo_cal]
 
     with pytest.raises(CalendarNotFoundError):
-        service.list_events_for_task("Private", "task-1", calendar_names=["Nonexistent"])
+        service.list_events(calendar_names=["Nonexistent"], linked_task="task-1")
 
 
-def test_list_events_for_task_sorted_by_start(service, principal):
+def test_list_events_linked_task_sorted_by_start(service, principal):
     todo_cal = _make_calendar("Private", components=["VTODO"])
     event_cal = _make_calendar("Events", components=["VEVENT"])
     later = _make_related_vevent("event-later", "task-1")
@@ -2816,249 +2838,607 @@ def test_list_events_for_task_sorted_by_start(service, principal):
     event_cal.events.return_value = [_make_event_obj(later), _make_event_obj(earlier)]
     principal.calendars.return_value = [todo_cal, event_cal]
 
-    result = service.list_events_for_task("Private", "task-1")
+    result = service.list_events(linked_task="task-1")
 
     assert [e["uid"] for e in result] == ["event-earlier", "event-later"]
 
 
-# --- create_event_from_task ---
+# --- names: exact wins, otherwise ignoring case ---
 
 
-def _todo_obj(uid: str = "task-1", **fields) -> MagicMock:
-    todo = Todo()
-    todo.add("uid", uid)
-    mapping.apply_task_fields(todo, mapping.TaskFields(**fields))
-    obj = MagicMock()
-    obj.icalendar_component = todo
-    return obj
+def test_an_exact_name_wins_over_one_that_differs_in_case(service, principal):
+    lower = _make_calendar("groceries", "https://cloud.example.com/dav/lower/")
+    upper = _make_calendar("Groceries", "https://cloud.example.com/dav/upper/")
+    lower.todos.return_value = [_todo_obj("low", title="Low")]
+    upper.todos.return_value = [_todo_obj("up", title="Up")]
+    principal.calendars.return_value = [lower, upper]
+
+    assert [t["uid"] for t in service.list_tasks("groceries")] == ["low"]
+    assert [t["uid"] for t in service.list_tasks("Groceries")] == ["up"]
 
 
-def test_create_event_from_task_uses_due_datetime(service, principal):
-    todo_cal = _make_calendar("Private", components=["VTODO"])
-    todo_cal.get_todo_by_uid.return_value = _todo_obj(
-        title="Taxes",
-        due_date="2026-07-20T14:00:00",
-        start_date="2026-07-20T14:00:00",
-        notes="Receipts",
-        location="Home",
+def test_a_name_in_another_case_finds_the_only_fit_and_reports_its_real_name(service, principal):
+    calendar = _make_calendar("Groceries")
+    calendar.todos.return_value = [_todo_obj("a", title="Milk")]
+    principal.calendars.return_value = [calendar]
+
+    assert [t["list"] for t in service.list_tasks("GROCERIES")] == ["Groceries"]
+
+
+def test_two_spellings_of_one_list_return_its_tasks_once(service, principal):
+    calendar = _make_calendar("Groceries")
+    calendar.todos.return_value = [_todo_obj("a", title="Milk")]
+    principal.calendars.return_value = [calendar]
+
+    assert [t["uid"] for t in service.list_tasks(["Groceries", "groceries"])] == ["a"]
+
+
+def test_a_name_fitting_several_lists_only_by_case_is_refused(service, principal):
+    principal.calendars.return_value = [
+        _make_calendar("Groceries", "https://cloud.example.com/dav/g1/"),
+        _make_calendar("GROCERIES", "https://cloud.example.com/dav/g2/"),
+    ]
+
+    with pytest.raises(TaskMcpError, match="fits several task lists: GROCERIES, Groceries"):
+        service.list_tasks("groceries")
+
+
+@pytest.mark.parametrize(
+    ("call", "error", "components"),
+    [
+        (lambda svc: svc.list_tasks("Nope"), TaskListNotFoundError, ["VTODO"]),
+        (lambda svc: svc.get_event("Nope", "e1"), CalendarNotFoundError, ["VEVENT"]),
+    ],
+    ids=["task list", "calendar"],
+)
+def test_a_not_found_error_names_what_is_available(service, principal, call, error, components):
+    principal.calendars.return_value = [
+        _make_calendar("Work", "https://cloud.example.com/dav/w/", components=components),
+        _make_calendar("errands", "https://cloud.example.com/dav/e/", components=components),
+    ]
+
+    with pytest.raises(error, match=r"'Nope' was not found\. Available: errands, Work\."):
+        call(service)
+
+
+@pytest.mark.parametrize(
+    ("call", "error", "component"),
+    [
+        (
+            lambda svc: svc.create_task_list("groceries"),
+            TaskListAlreadyExistsError,
+            "VTODO",
+        ),
+        (
+            lambda svc: svc.create_calendar("groceries"),
+            CalendarAlreadyExistsError,
+            "VEVENT",
+        ),
+        (
+            lambda svc: svc.rename_task_list("Other", "GROCERIES"),
+            TaskListAlreadyExistsError,
+            "VTODO",
+        ),
+        (
+            lambda svc: svc.update_calendar("Other", new_name="GROCERIES"),
+            CalendarAlreadyExistsError,
+            "VEVENT",
+        ),
+    ],
+    ids=["create list", "create calendar", "rename list", "rename calendar"],
+)
+def test_a_name_differing_only_in_case_counts_as_taken(service, principal, call, error, component):
+    other = _make_calendar("Other", "https://cloud.example.com/dav/o/", components=[component])
+    principal.calendars.return_value = [
+        _make_calendar("Groceries", components=[component]),
+        other,
+    ]
+
+    with pytest.raises(error, match="named 'Groceries' already exists"):
+        call(service)
+
+    principal.make_calendar.assert_not_called()
+    other.set_properties.assert_not_called()
+
+
+def test_a_list_may_be_renamed_to_another_case_of_its_own_name(service, principal):
+    calendar = _make_calendar("groceries")
+    principal.calendars.return_value = [calendar]
+
+    assert service.rename_task_list("groceries", "Groceries") == {"name": "Groceries"}
+    calendar.set_properties.assert_called_once()
+
+
+# --- deleting a collection that still holds something ---
+
+
+def _done_todo_obj(uid: str, status: str = "completed") -> MagicMock:
+    return _todo_obj(uid, title=uid, status=status)
+
+
+def test_delete_task_list_with_tasks_is_refused_and_counts_them(service, principal):
+    calendar = _make_calendar("Groceries")
+    calendar.todos.return_value = [
+        _todo_obj("a", title="a"),
+        _todo_obj("b", title="b"),
+        _done_todo_obj("c"),
+    ]
+    principal.calendars.return_value = [calendar]
+
+    with pytest.raises(InvalidTaskDataError) as exc_info:
+        service.delete_task_list("Groceries")
+
+    assert "contains 2 open and 1 completed tasks" in str(exc_info.value)
+    assert "with_tasks" in str(exc_info.value)
+    calendar.todos.assert_called_with(include_completed=True)
+    calendar.delete.assert_not_called()
+
+
+def test_delete_task_list_with_tasks_set_deletes_and_returns_the_number(service, principal):
+    calendar = _make_calendar("Groceries")
+    calendar.todos.return_value = [_todo_obj("a", title="a"), _done_todo_obj("c", "cancelled")]
+    principal.calendars.return_value = [calendar]
+
+    result = service.delete_task_list("groceries", with_tasks=True)
+
+    assert result == {"name": "Groceries", "tasks": 2}
+    calendar.delete.assert_called_once_with()
+
+
+def test_delete_calendar_with_events_is_refused_and_counts_them(service, principal):
+    calendar = _make_calendar("Events", components=["VEVENT"])
+    calendar.events.return_value = [_make_event_obj(), _make_event_obj()]
+    principal.calendars.return_value = [calendar]
+
+    with pytest.raises(InvalidEventDataError, match="contains 2 events.*with_events"):
+        service.delete_calendar("Events")
+    calendar.delete.assert_not_called()
+
+    assert service.delete_calendar("Events", with_events=True) == {"name": "Events", "events": 2}
+    calendar.delete.assert_called_once_with()
+
+
+def test_delete_task_list_never_takes_events_with_it(service, principal):
+    mixed = _make_calendar("Mixed", components=["VEVENT", "VTODO"])
+    mixed.events.return_value = [_make_event_obj()]
+    mixed.todos.return_value = []
+    principal.calendars.return_value = [mixed]
+
+    with pytest.raises(InvalidTaskDataError, match="also a calendar with 1 event,"):
+        service.delete_task_list("Mixed", with_tasks=True)
+    mixed.delete.assert_not_called()
+
+
+def test_delete_calendar_never_takes_tasks_with_it(service, principal):
+    mixed = _make_calendar("Mixed", components=["VEVENT", "VTODO"])
+    mixed.events.return_value = []
+    mixed.todos.return_value = [_done_todo_obj("c")]
+    principal.calendars.return_value = [mixed]
+
+    with pytest.raises(InvalidEventDataError, match="also a task list with 1 task,"):
+        service.delete_calendar("Mixed", with_events=True)
+    mixed.delete.assert_not_called()
+
+
+# --- complete_tasks: subtasks and repeating tasks ---
+
+
+def _list_of(principal, *objs: MagicMock) -> MagicMock:
+    """A task list holding `objs`, each readable by its uid."""
+    calendar = _make_calendar("Personal")
+    by_uid = {str(o.icalendar_component["uid"]): o for o in objs}
+    calendar.todos.return_value = list(objs)
+    calendar.get_todo_by_uid.side_effect = lambda uid: by_uid[uid]
+    principal.calendars.return_value = [calendar]
+    return calendar
+
+
+def test_complete_tasks_completes_open_subtasks_at_every_depth(service, principal):
+    parent = _todo_obj("parent", title="Parent")
+    child = _todo_obj("child", title="Child", parent_task="parent")
+    grandchild = _todo_obj("grandchild", title="Grandchild", parent_task="child")
+    done = _todo_obj("done", title="Done", parent_task="parent", status="completed")
+    cancelled = _todo_obj("off", title="Off", parent_task="parent", status="cancelled")
+    other = _todo_obj("other", title="Other")
+    _list_of(principal, parent, child, grandchild, done, cancelled, other)
+
+    result = service.complete_tasks("Personal", ["parent"])
+
+    assert [t["uid"] for t in result["tasks"]] == ["parent", "child", "grandchild"]
+    assert {t["status"] for t in result["tasks"]} == {"completed"}
+    for untouched in (done, cancelled, other):
+        untouched.save.assert_not_called()
+
+
+def _repeating_obj(**fields: Any) -> MagicMock:
+    return _todo_obj(
+        "trash",
+        title="Trash",
+        start_date="2026-09-01",
+        due_date="2026-09-01",
         recurrence="FREQ=WEEKLY",
+        **fields,
     )
-    event_cal = _make_calendar("Events", components=["VEVENT"])
-    principal.calendars.return_value = [todo_cal, event_cal]
-
-    uid = service.create_event_from_task("Private", "task-1", "Events", duration_minutes=30)
-
-    _, kwargs = event_cal.save_event.call_args
-    ical_text = kwargs["ical"]
-    assert "SUMMARY:Taxes" in ical_text
-    # Timeboxing produces an ordinary event: anchored to the zone the task's
-    # due date was read in, exactly like create_event with the same value.
-    assert "DTSTART;TZID=Europe/Berlin:20260720T140000" in ical_text
-    assert "DTEND;TZID=Europe/Berlin:20260720T143000" in ical_text
-    assert "BEGIN:VTIMEZONE" in ical_text
-    assert "RELATED-TO;RELTYPE=PARENT:task-1" in ical_text
-    assert "RRULE:FREQ=WEEKLY" in ical_text
-    assert uid
 
 
-def test_create_event_from_task_keeps_an_explicit_zone_name(service, principal):
-    """An explicit start zone survives into the event, offsets stay UTC.
+def _saved_todo(ical: str) -> Any:
+    return Calendar.from_ical(ical).walk("VTODO")[0]
 
-    `create_event_from_task` is the one event-creating path that re-formatted
-    its start before handing it on, which flattened every zone to a numeric
-    offset - so the timebox for a task was the only event that could never be
-    zone-anchored.
-    """
-    todo_cal = _make_calendar("Private", components=["VTODO"])
-    todo_cal.get_todo_by_uid.return_value = _todo_obj(title="Taxes")
-    event_cal = _make_calendar("Events", components=["VEVENT"])
-    principal.calendars.return_value = [todo_cal, event_cal]
 
-    service.create_event_from_task(
-        "Private",
-        "task-1",
+def test_completing_a_repeating_task_stores_the_finished_date_first(service, principal):
+    obj = _repeating_obj()
+    calendar = _list_of(principal, obj)
+    order = MagicMock()
+    order.attach_mock(calendar.save_todo, "store_finished")
+    order.attach_mock(obj.save, "move_on")
+
+    result = service.complete_tasks("Personal", ["trash"])
+
+    assert [c[0] for c in order.mock_calls if c[0] in ("store_finished", "move_on")] == [
+        "store_finished",
+        "move_on",
+    ]
+    finished = mapping.parse_vtodo(_saved_todo(calendar.save_todo.call_args.kwargs["ical"]))
+    assert finished["uid"] != "trash"
+    assert finished["status"] == "completed"
+    assert finished["due_date"] == "2026-09-01"
+    assert finished["recurrence"] is None
+    assert [(t["uid"], t["status"], t["due_date"]) for t in result["tasks"]] == [
+        ("trash", "open", "2026-09-08")
+    ]
+
+
+def test_the_finished_date_keeps_its_uid_when_storing_it_is_retried(service, principal):
+    calendar = _list_of(principal, _repeating_obj())
+    calendar.save_todo.side_effect = [
+        caldav_client_module._http_errors.ConnectionError("lost"),
+        MagicMock(),
+    ]
+    # The failed attempt changed the object in memory, so hand out a fresh one.
+    calendar.get_todo_by_uid.side_effect = [_repeating_obj(), _repeating_obj()]
+
+    service.complete_tasks("Personal", ["trash"])
+
+    uids = [str(_saved_todo(c.kwargs["ical"])["uid"]) for c in calendar.save_todo.call_args_list]
+    assert len(uids) == 2
+    assert uids[0] == uids[1]
+
+
+def test_a_lost_answer_does_not_skip_a_date(service, principal):
+    """The server moved the task on, but the answer never arrived."""
+    stored = _repeating_obj().icalendar_component
+
+    def read(uid: str) -> MagicMock:
+        obj = MagicMock()
+        obj.icalendar_component = stored.copy()
+
+        def save() -> None:
+            nonlocal stored
+            stored = obj.icalendar_component
+            raise caldav_client_module._http_errors.ConnectionError("lost")
+
+        obj.save.side_effect = save
+        return obj
+
+    calendar = _list_of(principal, _repeating_obj())
+    calendar.get_todo_by_uid.side_effect = read
+
+    result = service.complete_tasks("Personal", ["trash"])
+
+    assert mapping.parse_vtodo(stored)["due_date"] == "2026-09-08"
+    assert [t["due_date"] for t in result["tasks"]] == ["2026-09-08"]
+    calendar.save_todo.assert_called_once()
+
+
+def test_completing_the_last_date_completes_the_task_itself(service, principal):
+    obj = _todo_obj(
+        "once",
+        title="Once",
+        start_date="2026-09-01",
+        due_date="2026-09-01",
+        recurrence="FREQ=WEEKLY;COUNT=1",
+    )
+    calendar = _list_of(principal, obj)
+
+    result = service.complete_tasks("Personal", ["once"])
+
+    assert result["tasks"][0]["status"] == "completed"
+    calendar.save_todo.assert_not_called()
+
+
+# --- delete_tasks and subtasks ---
+
+
+def test_delete_tasks_refuses_to_leave_subtasks_behind(service, principal):
+    _list_of(
+        principal,
+        _todo_obj("parent", title="Parent"),
+        _todo_obj("child", title="Child", parent_task="parent"),
+    )
+
+    with pytest.raises(InvalidTaskDataError, match=r"'Child' \(child\).*with_subtasks"):
+        service.delete_tasks("Personal", ["parent"])
+
+    service._client.delete.assert_not_called()
+
+
+def test_delete_tasks_with_subtasks_deletes_the_subtasks_first(service, principal):
+    parent = _todo_obj("parent", title="Parent")
+    child = _todo_obj("child", title="Child", parent_task="parent")
+    _list_of(principal, parent, child)
+
+    result = service.delete_tasks("Personal", ["parent"], with_subtasks=True)
+
+    assert [c.args[0] for c in service._client.delete.call_args_list] == [
+        str(child.url),
+        str(parent.url),
+    ]
+    assert [t["uid"] for t in result["tasks"]] == ["parent", "child"]
+
+
+def test_delete_tasks_keeps_a_parent_whose_subtask_could_not_be_deleted(service, principal):
+    parent = _todo_obj("parent", title="Parent")
+    child = _todo_obj("child", title="Child", parent_task="parent")
+    other = _todo_obj("other", title="Other")
+    calendar = _list_of(principal, parent, child, other)
+
+    def read(uid: str) -> MagicMock:
+        if uid == "child":
+            raise caldav_error.NotFoundError("gone")
+        return {"parent": parent, "other": other}[uid]
+
+    calendar.get_todo_by_uid.side_effect = read
+
+    result = service.delete_tasks("Personal", ["parent", "other"], with_subtasks=True)
+
+    assert [t["uid"] for t in result["tasks"]] == ["other"]
+    # In the order of the family, although subtasks are deleted first.
+    assert [f["uid"] for f in result["failed"]] == ["parent", "child"]
+    errors = {f["uid"]: f["error"] for f in result["failed"]}
+    assert "was kept because its subtask 'child'" in errors["parent"]
+    assert_not_deleted(service, parent)
+
+
+# --- update_tasks: single tags and exception dates ---
+
+
+def test_update_tasks_adds_and_removes_tags_keeping_the_rest(service, principal):
+    a = _todo_obj("a", title="a", tags=["home", "old"])
+    b = _todo_obj("b", title="b")
+    _list_of(principal, a, b)
+
+    result = service.update_tasks(
+        "Personal", ["a", "b"], mapping.TaskFields(add_tags=["new"], remove_tags=["OLD"])
+    )
+
+    assert [t["tags"] for t in result["tasks"]] == [["home", "new"], ["new"]]
+
+
+def test_update_tasks_adds_and_removes_single_exception_dates(service, principal):
+    obj = _repeating_obj()
+    _list_of(principal, obj)
+
+    service.update_tasks(
+        "Personal",
+        ["trash"],
+        mapping.TaskFields(add_exception_dates=["2026-09-08", "2026-09-15"]),
+    )
+    result = service.update_tasks(
+        "Personal", ["trash"], mapping.TaskFields(remove_exception_dates=["2026-09-08"])
+    )
+
+    assert result["tasks"][0]["exception_dates"] == ["2026-09-15"]
+
+
+# --- create batches ---
+
+
+def test_create_tasks_reports_a_bad_entry_by_title_and_creates_the_rest(service, principal):
+    calendar = _list_of(principal)
+
+    result = service.create_tasks(
+        "Personal",
+        [
+            mapping.TaskFields(title="One"),
+            mapping.TaskFields(title="Bad", due_date="not a date"),
+            mapping.TaskFields(title="Two"),
+        ],
+    )
+
+    assert [t["title"] for t in result["tasks"]] == ["One", "Two"]
+    assert [f["title"] for f in result["failed"]] == ["Bad"]
+    assert calendar.save_todo.call_count == 2
+
+
+def test_create_events_reports_a_bad_entry_by_title_and_creates_the_rest(service, principal):
+    calendar = _make_calendar("Events", components=["VEVENT"])
+    principal.calendars.return_value = [calendar]
+
+    result = service.create_events(
         "Events",
-        start="2026-07-20T09:00:00 Asia/Tokyo",
-        duration_minutes=45,
+        [
+            event_mapping.EventFields(title="Bad"),
+            event_mapping.EventFields(title="Good", start="2026-07-20T14:00:00"),
+        ],
     )
 
-    ical_text = event_cal.save_event.call_args[1]["ical"]
-    assert "DTSTART;TZID=Asia/Tokyo:20260720T090000" in ical_text
-    assert "DTEND;TZID=Asia/Tokyo:20260720T094500" in ical_text
-    assert "TZID:Asia/Tokyo" in ical_text
+    assert [e["title"] for e in result["events"]] == ["Good"]
+    assert [f["title"] for f in result["failed"]] == ["Bad"]
+    calendar.save_event.assert_called_once()
 
 
-def test_create_event_from_task_explicit_offset_start_stays_utc(service, principal):
-    """An explicit numeric offset keeps `create_event`'s rule, deliberately.
+def test_create_tasks_raises_when_every_entry_is_bad(service, principal):
+    _list_of(principal)
 
-    An offset names an instant, not a zone, and `create_event` stores such a
-    value as plain UTC rather than inventing a TZID for it - the timebox path
-    must not quietly disagree with it.
-    """
-    todo_cal = _make_calendar("Private", components=["VTODO"])
-    todo_cal.get_todo_by_uid.return_value = _todo_obj(title="Taxes")
-    event_cal = _make_calendar("Events", components=["VEVENT"])
-    principal.calendars.return_value = [todo_cal, event_cal]
+    with pytest.raises(TaskMcpError, match="All 2 failed"):
+        service.create_tasks("Personal", [mapping.TaskFields(), mapping.TaskFields()])
 
-    service.create_event_from_task(
-        "Private", "task-1", "Events", start="2026-07-20T14:00:00+05:00", duration_minutes=30
+
+@pytest.mark.parametrize(
+    ("component", "save", "create"),
+    [
+        (
+            "VTODO",
+            "save_todo",
+            lambda svc: svc.create_tasks("Box", [mapping.TaskFields(title="x")]),
+        ),
+        (
+            "VEVENT",
+            "save_event",
+            lambda svc: svc.create_events(
+                "Box", [event_mapping.EventFields(title="x", start="2026-07-20")]
+            ),
+        ),
+    ],
+    ids=["tasks", "events"],
+)
+def test_a_retried_create_writes_the_same_uid_again(service, principal, component, save, create):
+    calendar = _make_calendar("Box", components=[component])
+    principal.calendars.return_value = [calendar]
+    write = getattr(calendar, save)
+    write.side_effect = [caldav_client_module._http_errors.ConnectionError("lost"), MagicMock()]
+
+    create(service)
+
+    uids = [
+        uid
+        for c in write.call_args_list
+        for uid in re.findall(r"^UID:(\S+)", c.kwargs["ical"], re.M)
+    ]
+    assert len(uids) == 2
+    assert uids[0] == uids[1]
+
+
+# --- list filters: completed_after and missing ---
+
+
+def test_list_tasks_completed_after_reads_and_keeps_completed_tasks(service, principal):
+    old = _todo_obj("old", title="Old", status="completed")
+    old.icalendar_component["completed"].dt = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    new = _todo_obj("new", title="New", status="completed")
+    new.icalendar_component["completed"].dt = datetime(2026, 8, 1, tzinfo=timezone.utc)
+    calendar = _list_of(principal, old, new, _todo_obj("open", title="Open"))
+
+    result = service.list_tasks("Personal", completed_after="2026-07-01")
+
+    calendar.todos.assert_called_once_with(include_completed=True)
+    assert [t["uid"] for t in result] == ["new"]
+
+
+def test_list_tasks_missing_keeps_tasks_on_which_every_named_field_is_empty(service, principal):
+    _list_of(
+        principal,
+        _todo_obj("bare", title="Bare"),
+        _todo_obj("tagged", title="Tagged", tags=["x"]),
+        _todo_obj("private", title="Private", visibility="private"),
     )
 
-    ical_text = event_cal.save_event.call_args[1]["ical"]
-    assert "DTSTART:20260720T090000Z" in ical_text
-    assert "DTEND:20260720T093000Z" in ical_text
-    assert "VTIMEZONE" not in ical_text
+    result = service.list_tasks("Personal", missing=["tags", "visibility"])
+
+    assert [t["uid"] for t in result] == ["bare"]
+    with pytest.raises(InvalidTaskDataError, match="Unknown missing entries: colour"):
+        service.list_tasks("Personal", missing=["colour"])
 
 
-def test_create_event_from_task_spanning_a_dst_change_keeps_its_real_length(service, principal):
-    """`duration_minutes` is a real duration, not a wall-clock one.
+# --- links into Nextcloud ---
 
-    Adding the timedelta to a zone-aware start does wall-clock arithmetic, so
-    a 120-minute block starting an hour before the spring-forward jump would
-    end up 180 real minutes long.
-    """
-    todo_cal = _make_calendar("Private", components=["VTODO"])
-    todo_cal.get_todo_by_uid.return_value = _todo_obj(title="Taxes")
-    event_cal = _make_calendar("Events", components=["VEVENT"])
-    principal.calendars.return_value = [todo_cal, event_cal]
 
-    service.create_event_from_task(
-        "Private", "task-1", "Events", start="2026-03-29T01:30:00", duration_minutes=120
+@pytest.fixture
+def linking_service(mock_dav_client) -> CalDavService:
+    return CalDavService(
+        url="https://cloud.example.com/dav/",
+        username="u",
+        password="p",
+        link_base="https://cloud.example.com/",
     )
 
-    ical_text = event_cal.save_event.call_args[1]["ical"]
-    assert "DTSTART;TZID=Europe/Berlin:20260329T013000" in ical_text
-    # 01:30 CET + 2 real hours = 04:30 CEST, not 03:30.
-    assert "DTEND;TZID=Europe/Berlin:20260329T043000" in ical_text
 
+def test_a_task_row_links_to_the_tasks_app(linking_service, principal):
+    obj = _todo_obj("a", title="a")
+    obj.url = "https://cloud.example.com/remote.php/dav/calendars/u/personal/a.ics"
+    _list_of(principal, obj)
 
-def test_create_event_from_task_all_day_due_date(service, principal):
-    todo_cal = _make_calendar("Private", components=["VTODO"])
-    todo_cal.get_todo_by_uid.return_value = _todo_obj(title="Taxes", due_date="2026-07-20")
-    event_cal = _make_calendar("Events", components=["VEVENT"])
-    principal.calendars.return_value = [todo_cal, event_cal]
+    [row] = linking_service.list_tasks("Personal")
 
-    service.create_event_from_task("Private", "task-1", "Events")
-
-    _, kwargs = event_cal.save_event.call_args
-    assert "DTSTART;VALUE=DATE:20260720" in kwargs["ical"]
-
-
-def test_create_event_from_task_without_due_or_start_raises(service, principal):
-    todo_cal = _make_calendar("Private", components=["VTODO"])
-    todo_cal.get_todo_by_uid.return_value = _todo_obj(title="Taxes")
-    principal.calendars.return_value = [todo_cal]
-
-    with pytest.raises(InvalidEventDataError, match="due_date"):
-        service.create_event_from_task("Private", "task-1", "Events")
-
-
-def test_create_event_from_task_rejects_nonpositive_duration(service):
-    with pytest.raises(InvalidEventDataError, match="duration_minutes"):
-        service.create_event_from_task("Private", "task-1", "Events", duration_minutes=0)
-
-
-def test_create_event_from_task_neither_duration_nor_end_defaults_to_60_minutes(service, principal):
-    todo_cal = _make_calendar("Private", components=["VTODO"])
-    todo_cal.get_todo_by_uid.return_value = _todo_obj(title="Taxes", due_date="2026-07-20T14:00:00")
-    event_cal = _make_calendar("Events", components=["VEVENT"])
-    principal.calendars.return_value = [todo_cal, event_cal]
-
-    service.create_event_from_task("Private", "task-1", "Events")
-
-    _, kwargs = event_cal.save_event.call_args
-    ical_text = kwargs["ical"]
-    assert "DTSTART;TZID=Europe/Berlin:20260720T140000" in ical_text
-    assert "DTEND;TZID=Europe/Berlin:20260720T150000" in ical_text
-
-
-def test_create_event_from_task_explicit_end(service, principal):
-    todo_cal = _make_calendar("Private", components=["VTODO"])
-    todo_cal.get_todo_by_uid.return_value = _todo_obj(title="Taxes", due_date="2026-07-20T14:00:00")
-    event_cal = _make_calendar("Events", components=["VEVENT"])
-    principal.calendars.return_value = [todo_cal, event_cal]
-
-    service.create_event_from_task("Private", "task-1", "Events", end="2026-07-20T18:00:00+02:00")
-
-    _, kwargs = event_cal.save_event.call_args
-    ical_text = kwargs["ical"]
-    assert "DTSTART;TZID=Europe/Berlin:20260720T140000" in ical_text
-    assert "DTEND;TZID=Europe/Berlin:20260720T180000" in ical_text
-
-
-def test_create_event_from_task_end_and_duration_minutes_together_raises(service):
-    with pytest.raises(InvalidEventDataError, match="end.*duration_minutes|duration_minutes.*end"):
-        service.create_event_from_task(
-            "Private", "task-1", "Events", end="2026-07-20T18:00:00", duration_minutes=30
-        )
-
-
-def test_create_event_from_task_description_empty_string_overrides_notes(service, principal):
-    todo_cal = _make_calendar("Private", components=["VTODO"])
-    todo_cal.get_todo_by_uid.return_value = _todo_obj(
-        title="Taxes", due_date="2026-07-20T14:00:00", notes="Receipts"
-    )
-    event_cal = _make_calendar("Events", components=["VEVENT"])
-    principal.calendars.return_value = [todo_cal, event_cal]
-
-    service.create_event_from_task("Private", "task-1", "Events", description="")
-
-    _, kwargs = event_cal.save_event.call_args
-    # An explicit "" *sets* an empty description (distinct from not writing
-    # DESCRIPTION at all) - it must not fall back to the task's notes.
-    assert "DESCRIPTION:\r\n" in kwargs["ical"]
-    assert "Receipts" not in kwargs["ical"]
-
-
-def test_create_event_from_task_description_none_inherits_notes(service, principal):
-    todo_cal = _make_calendar("Private", components=["VTODO"])
-    todo_cal.get_todo_by_uid.return_value = _todo_obj(
-        title="Taxes", due_date="2026-07-20T14:00:00", notes="Gather receipts"
-    )
-    event_cal = _make_calendar("Events", components=["VEVENT"])
-    principal.calendars.return_value = [todo_cal, event_cal]
-
-    service.create_event_from_task("Private", "task-1", "Events")
-
-    _, kwargs = event_cal.save_event.call_args
-    assert "DESCRIPTION:Gather receipts" in kwargs["ical"]
-
-
-def test_create_event_from_task_reminders_and_visibility_pass_through(service, principal):
-    todo_cal = _make_calendar("Private", components=["VTODO"])
-    todo_cal.get_todo_by_uid.return_value = _todo_obj(title="Taxes", due_date="2026-07-20T14:00:00")
-    event_cal = _make_calendar("Events", components=["VEVENT"])
-    principal.calendars.return_value = [todo_cal, event_cal]
-
-    service.create_event_from_task(
-        "Private",
-        "task-1",
-        "Events",
-        reminders=["-PT30M"],
-        visibility="private",
+    assert row["nextcloud_link"] == (
+        "https://cloud.example.com/index.php/apps/tasks/calendars/personal/tasks/a.ics"
     )
 
-    _, kwargs = event_cal.save_event.call_args
-    ical_text = kwargs["ical"]
-    assert "BEGIN:VALARM" in ical_text
-    assert "CLASS:PRIVATE" in ical_text
+
+def test_a_task_link_names_the_file_the_way_the_tasks_app_does(linking_service, principal):
+    """Checked in the Tasks app 0.18.1: it compares the name in Nextcloud's own spelling."""
+    obj = _todo_obj("a", title="a")
+    obj.url = (
+        "https://cloud.example.com/remote.php/dav/calendars/u/"
+        "shared_by_anna%20b%40example.com/we%20ird%40x%25%20%C3%BC.ics"
+    )
+    _list_of(principal, obj)
+
+    [row] = linking_service.list_tasks("Personal")
+
+    _, _, collection, _, name = row["nextcloud_link"].rsplit("/", 4)
+    assert unquote(collection) == "shared_by_anna%20b@example.com"
+    assert unquote(name) == "we%20ird@x%25%20%c3%bc.ics"
 
 
-def test_create_event_from_task_all_day_explicit_end(service, principal):
-    """An all-day start still allows an explicit (date-only) end to extend
-    the event beyond a single day; duration_minutes stays ignored either way."""
-    todo_cal = _make_calendar("Private", components=["VTODO"])
-    todo_cal.get_todo_by_uid.return_value = _todo_obj(title="Taxes", due_date="2026-07-20")
-    event_cal = _make_calendar("Events", components=["VEVENT"])
-    principal.calendars.return_value = [todo_cal, event_cal]
+def test_an_event_row_links_to_the_calendar_app(linking_service, principal):
+    calendar = _make_calendar("Events", components=["VEVENT"])
+    obj = _make_event_obj()
+    obj.url = "https://cloud.example.com/remote.php/dav/calendars/u/events/e.ics"
+    calendar.event_by_uid.return_value = obj
+    principal.calendars.return_value = [calendar]
 
-    service.create_event_from_task("Private", "task-1", "Events", end="2026-07-22")
+    row = linking_service.get_event("Events", "event-1")
 
-    _, kwargs = event_cal.save_event.call_args
-    ical_text = kwargs["ical"]
-    assert "DTSTART;VALUE=DATE:20260720" in ical_text
-    # end is the inclusive last day; RFC 5545 DTEND is exclusive (+1 day).
-    assert "DTEND;VALUE=DATE:20260723" in ical_text
+    encoded = base64.b64encode(b"/remote.php/dav/calendars/u/events/e.ics").decode()
+    assert row["nextcloud_link"] == (
+        "https://cloud.example.com/index.php/apps/calendar/edit/" + quote(encoded, safe="")
+    )
+
+
+def test_rows_have_no_link_without_a_link_base(service, principal):
+    _list_of(principal, _todo_obj("a", title="a"))
+
+    assert "nextcloud_link" not in service.list_tasks("Personal")[0]
+
+
+def test_a_deleted_task_has_no_link(linking_service, principal):
+    _list_of(principal, _todo_obj("a", title="a"))
+
+    result = linking_service.delete_tasks("Personal", ["a"])
+
+    assert "nextcloud_link" not in result["tasks"][0]
+
+
+# --- no backoff while creating a collection ---
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [None, caldav_error.RateLimitError("https://cloud.example.com/dav/")],
+    ids=["created", "rate limited"],
+)
+def test_backoff_is_off_only_while_a_collection_is_created(service, principal, outcome):
+    principal.calendars.return_value = []
+    service._client.rate_limit_handle = True
+    seen: list[bool] = []
+
+    def make_calendar(**kwargs: Any) -> MagicMock:
+        seen.append(service._client.rate_limit_handle)
+        if outcome is not None:
+            raise outcome
+        return _make_calendar("Groceries")
+
+    principal.make_calendar.side_effect = make_calendar
+
+    if outcome is None:
+        service.create_task_list("Groceries")
+    else:
+        with pytest.raises(TaskMcpError, match="rate-limiting"):
+            service.create_task_list("Groceries")
+
+    assert seen == [False]
+    assert service._client.rate_limit_handle is True
 
 
 # --- get_agenda ---
@@ -3234,13 +3614,15 @@ def test_create_event_with_attendees_sets_organizer_and_attendee(service, princi
     event_cal = _make_calendar("Events", components=["VEVENT"])
     principal.calendars.return_value = [event_cal]
 
-    service.create_event(
+    service.create_events(
         "Events",
-        event_mapping.EventFields(
-            title="Meeting",
-            start="2026-07-20T14:00:00",
-            attendees=[{"email": "a@example.com", "name": "Alice"}],
-        ),
+        [
+            event_mapping.EventFields(
+                title="Meeting",
+                start="2026-07-20T14:00:00",
+                attendees=[{"email": "a@example.com", "name": "Alice"}],
+            )
+        ],
     )
 
     _, kwargs = event_cal.save_event.call_args
@@ -3254,8 +3636,8 @@ def test_create_event_without_attendees_does_not_discover_own_address(service, p
     event_cal = _make_calendar("Events", components=["VEVENT"])
     principal.calendars.return_value = [event_cal]
 
-    service.create_event(
-        "Events", event_mapping.EventFields(title="Meeting", start="2026-07-20T14:00:00")
+    service.create_events(
+        "Events", [event_mapping.EventFields(title="Meeting", start="2026-07-20T14:00:00")]
     )
 
     principal.get_vcal_address.assert_not_called()
@@ -3268,13 +3650,15 @@ def test_own_organizer_address_falls_back_to_calendar_user_address_set(service, 
     event_cal = _make_calendar("Events", components=["VEVENT"])
     principal.calendars.return_value = [event_cal]
 
-    service.create_event(
+    service.create_events(
         "Events",
-        event_mapping.EventFields(
-            title="Meeting",
-            start="2026-07-20T14:00:00",
-            attendees=[{"email": "a@example.com"}],
-        ),
+        [
+            event_mapping.EventFields(
+                title="Meeting",
+                start="2026-07-20T14:00:00",
+                attendees=[{"email": "a@example.com"}],
+            )
+        ],
     )
 
     _, kwargs = event_cal.save_event.call_args
@@ -3290,13 +3674,15 @@ def test_own_organizer_address_falls_back_to_username_when_everything_fails(
     event_cal = _make_calendar("Events", components=["VEVENT"])
     principal.calendars.return_value = [event_cal]
 
-    service.create_event(
+    service.create_events(
         "Events",
-        event_mapping.EventFields(
-            title="Meeting",
-            start="2026-07-20T14:00:00",
-            attendees=[{"email": "a@example.com"}],
-        ),
+        [
+            event_mapping.EventFields(
+                title="Meeting",
+                start="2026-07-20T14:00:00",
+                attendees=[{"email": "a@example.com"}],
+            )
+        ],
     )
 
     _, kwargs = event_cal.save_event.call_args
@@ -3308,17 +3694,21 @@ def test_own_organizer_address_is_cached_across_calls(service, principal):
     event_cal = _make_calendar("Events", components=["VEVENT"])
     principal.calendars.return_value = [event_cal]
 
-    service.create_event(
+    service.create_events(
         "Events",
-        event_mapping.EventFields(
-            title="A", start="2026-07-20T14:00:00", attendees=[{"email": "a@example.com"}]
-        ),
+        [
+            event_mapping.EventFields(
+                title="A", start="2026-07-20T14:00:00", attendees=[{"email": "a@example.com"}]
+            )
+        ],
     )
-    service.create_event(
+    service.create_events(
         "Events",
-        event_mapping.EventFields(
-            title="B", start="2026-07-21T14:00:00", attendees=[{"email": "b@example.com"}]
-        ),
+        [
+            event_mapping.EventFields(
+                title="B", start="2026-07-21T14:00:00", attendees=[{"email": "b@example.com"}]
+            )
+        ],
     )
 
     assert principal.get_vcal_address.call_count == 1
@@ -3332,9 +3722,9 @@ def test_update_event_with_attendees_sets_organizer_when_absent(service, princip
     event_cal.event_by_uid.return_value = event_obj
     principal.calendars.return_value = [event_cal]
 
-    service.update_event(
+    service.update_events(
         "Events",
-        "event-1",
+        ["event-1"],
         event_mapping.EventFields(attendees=[{"email": "a@example.com"}]),
     )
 
@@ -3378,7 +3768,7 @@ def test_respond_to_event_writes_comment(service, principal):
     event_cal.event_by_uid.return_value = event_obj
     principal.calendars.return_value = [event_cal]
 
-    service.respond_to_event("Events", "event-1", "cancelled", comment="Can't make it")
+    service.respond_to_event("Events", "event-1", "declined", comment="Can't make it")
 
     assert str(component.get("comment")) == "Can't make it"
 
@@ -3464,11 +3854,15 @@ def test_get_free_busy_own_availability_queries_with_bounds(service, principal):
     service.get_free_busy("2026-07-20", "2026-07-21")
 
     _, kwargs = event_cal.search.call_args
-    assert kwargs["start"] == datetime(2026, 7, 20, tzinfo=ZoneInfo("Europe/Berlin"))
+    # A day more on both sides, because the server places all-day events by
+    # UTC days; what lies outside is cut from the answer.
+    assert kwargs["start"] == datetime(2026, 7, 19, tzinfo=ZoneInfo("Europe/Berlin"))
     # date-only `end` is inclusive of the whole day, so the exclusive filter
     # end is the start of the *next* day (same convention as list_events).
-    assert kwargs["end"] == datetime(2026, 7, 22, tzinfo=ZoneInfo("Europe/Berlin"))
+    assert kwargs["end"] == datetime(2026, 7, 23, tzinfo=ZoneInfo("Europe/Berlin"))
     assert kwargs["event"] is True
+    # A repeating event is busy on its dates in the period, not on its first one.
+    assert kwargs["expand"] is True
 
 
 def test_get_free_busy_returns_normalized_bounds(service, principal):
@@ -3498,10 +3892,6 @@ def test_get_free_busy_bounds_are_readings_that_exist(service, principal):
 
     assert result["start"] == "2026-09-06T01:00:00-03:00"
     assert result["end"] == "2026-09-07T00:00:00-03:00"
-    _, kwargs = event_cal.search.call_args
-    assert kwargs["start"].astimezone(timezone.utc) == datetime(
-        2026, 9, 6, 4, 0, tzinfo=timezone.utc
-    )
 
 
 def test_get_free_busy_own_availability_translates_generic_exception(service, principal):
@@ -3642,6 +4032,22 @@ def test_create_calendar_retries_with_suffixed_id_when_slug_occupied(service, pr
     assert kwargs["cal_id"] == "events-3"
 
 
+def test_create_task_list_finds_an_id_however_often_the_name_was_deleted(service, principal):
+    """Every deleted list keeps its id until the trash is emptied, 30 days by default."""
+    principal.calendars.return_value = []
+    new_calendar = _make_calendar("Groceries")
+
+    def make(name, cal_id, **kwargs):
+        if cal_id == "groceries" or cal_id.removeprefix("groceries-").isdecimal():
+            if len(cal_id) < len("groceries-") + 8:
+                raise caldav_error.MkcolError("405 Method Not Allowed")
+        return new_calendar
+
+    principal.make_calendar.side_effect = make
+
+    assert service.create_task_list("Groceries") == {"name": "Groceries"}
+
+
 def test_create_task_list_gives_up_when_all_candidate_ids_occupied(service, principal):
     principal.calendars.return_value = []
     principal.make_calendar.side_effect = caldav_error.MkcolError("405 Method Not Allowed")
@@ -3713,18 +4119,31 @@ _INVITE_XML = """<?xml version="1.0" encoding="utf-8"?>
 """
 
 
+def _share_server(dav_client: MagicMock, xml: str = _INVITE_XML) -> list[tuple[Any, ...]]:
+    """Accept every share POST and list the shares of `xml`; return the POSTs sent."""
+    posts: list[tuple[Any, ...]] = []
+
+    def respond(url, method="", body="", headers=None, **kwargs):
+        if method == "POST":
+            posts.append((url, method, body, headers))
+            return _dav_response(200)
+        return _dav_response(207, xml)
+
+    dav_client.request.side_effect = respond
+    return posts
+
+
 def test_share_calendar_posts_share_xml_with_read_write(service, principal, dav_client):
     calendar = _make_calendar(
         "Private", "https://cloud.example.com/dav/private/", components=["VEVENT"]
     )
     principal.calendars.return_value = [calendar]
-    dav_client.request.return_value = _dav_response(200)
+    posts = _share_server(dav_client)
 
     result = service.share_calendar("Private", "bob", write_access=True)
 
-    assert result == {"calendar_name": "Private", "recipient": "bob", "write_access": True}
-    args, _ = dav_client.request.call_args
-    url, method, body, headers = args
+    assert result == {"name": "Private", "recipient": "bob", "write_access": True}
+    [(url, method, body, headers)] = posts
     assert url == "https://cloud.example.com/dav/private/"
     assert method == "POST"
     assert headers["Content-Type"].startswith("application/xml")
@@ -3737,11 +4156,11 @@ def test_share_calendar_posts_share_xml_with_read_write(service, principal, dav_
 def test_share_calendar_read_only_omits_read_write_element(service, principal, dav_client):
     calendar = _make_calendar("Private", components=["VEVENT"])
     principal.calendars.return_value = [calendar]
-    dav_client.request.return_value = _dav_response(200)
+    posts = _share_server(dav_client)
 
     service.share_calendar("Private", "bob")
 
-    args, _ = dav_client.request.call_args
+    [args] = posts
     tree = etree.fromstring(args[2].encode("utf-8"))
     assert tree.find(".//{http://owncloud.org/ns}read-write") is None
 
@@ -3749,11 +4168,11 @@ def test_share_calendar_read_only_omits_read_write_element(service, principal, d
 def test_share_calendar_group_uses_groups_principal_href(service, principal, dav_client):
     calendar = _make_calendar("Private", components=["VEVENT"])
     principal.calendars.return_value = [calendar]
-    dav_client.request.return_value = _dav_response(200)
+    posts = _share_server(dav_client)
 
     service.share_calendar("Private", "team", group=True)
 
-    args, _ = dav_client.request.call_args
+    [args] = posts
     tree = etree.fromstring(args[2].encode("utf-8"))
     assert tree.find(".//{DAV:}href").text == "principal:principals/groups/team"
 
@@ -3761,11 +4180,11 @@ def test_share_calendar_group_uses_groups_principal_href(service, principal, dav
 def test_share_calendar_resolves_task_lists_too(service, principal, dav_client):
     calendar = _make_calendar("Tasks", components=["VTODO"])
     principal.calendars.return_value = [calendar]
-    dav_client.request.return_value = _dav_response(200)
+    _share_server(dav_client)
 
     result = service.share_calendar("Tasks", "bob")
 
-    assert result["calendar_name"] == "Tasks"
+    assert result["name"] == "Tasks"
 
 
 def test_share_calendar_requires_recipient(service, principal, dav_client):
@@ -3814,6 +4233,32 @@ def test_share_calendar_invalid_request_400_raises_clean_error(service, principa
 
     with pytest.raises(TaskMcpError, match="invalid"):
         service.share_calendar("Private", "not a valid id!!")
+
+
+@pytest.mark.parametrize(
+    ("recipient", "group", "kind"),
+    [
+        ("ghost", False, "user"),
+        # "bob" is shared with as a user; there is no group of that name.
+        ("bob", True, "group"),
+    ],
+)
+def test_share_calendar_reports_a_recipient_nextcloud_does_not_know(
+    service, principal, dav_client, recipient, group, kind
+):
+    """Nextcloud answers 200 and shares nothing, so the list of shares decides."""
+    principal.calendars.return_value = [_make_calendar("Private", components=["VEVENT"])]
+    _share_server(dav_client)
+
+    with pytest.raises(TaskMcpError, match=f"did not share .*no {kind} with this id"):
+        service.share_calendar("Private", recipient, group=group)
+
+
+def test_share_calendar_finds_the_recipient_ignoring_case(service, principal, dav_client):
+    principal.calendars.return_value = [_make_calendar("Private", components=["VEVENT"])]
+    _share_server(dav_client)
+
+    assert service.share_calendar("private", "Bob")["name"] == "Private"
 
 
 def test_unshare_calendar_posts_remove_xml(service, principal, dav_client):
@@ -3944,8 +4389,33 @@ _TRASHBIN_XML = f"""<?xml version="1.0" encoding="utf-8"?>
 """
 
 
+def _trash_server(
+    dav_client: MagicMock,
+    objects: str = _TRASHBIN_XML,
+    collections: str | None = None,
+    move: int | Exception = 204,
+) -> list[tuple[str, str]]:
+    """A trash bin holding `objects` and `collections`; return (url, destination) of each MOVE."""
+    moves: list[tuple[str, str]] = []
+
+    def respond(url, method="", body="", headers=None, **kwargs):
+        if method == "REPORT":
+            return _dav_response(207, objects)
+        if method == "MOVE":
+            moves.append((url, headers["Destination"]))
+            if isinstance(move, Exception):
+                raise move
+            return _dav_response(move)
+        # The PROPFIND for deleted collections asks for `deleted-at`, the one
+        # for the metadata of the live ones does not.
+        return _dav_response(207, collections if "deleted-at" in body else None)
+
+    dav_client.request.side_effect = respond
+    return moves
+
+
 def test_list_trash_parses_items_including_deleted_at_and_type(service, dav_client):
-    dav_client.request.return_value = _dav_response(207, _TRASHBIN_XML)
+    _trash_server(dav_client)
 
     result = service.list_trash()
 
@@ -3954,14 +4424,13 @@ def test_list_trash_parses_items_including_deleted_at_and_type(service, dav_clie
             "id": "42.ics",
             "title": "Shopping",
             "type": "task",
-            "calendar": "personal",
+            "list": "personal",
             "deleted_at": mapping.format_datetime_output(
                 datetime.fromtimestamp(1752000000, tz=timezone.utc)
             ),
         }
     ]
-    args, _ = dav_client.request.call_args
-    url, method, body, headers = args
+    url, method, body, headers = dav_client.request.call_args_list[0].args
     assert url == "https://cloud.example.com/dav/calendars/u/trashbin/objects/"
     # A calendar-query REPORT, not PROPFIND: Nextcloud answers a Depth-1
     # PROPFIND on trashbin/objects/ with 501 Not Implemented (issue #13).
@@ -3988,7 +4457,7 @@ def test_list_trash_missing_props_default_to_none(service, dav_client):
     result = service.list_trash()
 
     assert result == [
-        {"id": "7.ics", "title": None, "type": None, "calendar": None, "deleted_at": None}
+        {"id": "7.ics", "title": None, "type": None, "calendar": "", "deleted_at": None}
     ]
 
 
@@ -4063,6 +4532,85 @@ def test_list_trash_deleted_at_without_an_offset_is_read_as_utc(service, dav_cli
     assert result[0]["deleted_at"] == "2026-07-10T14:00:00+02:00"
 
 
+_DELETED_COLLECTIONS_XML = """<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:nc="http://nextcloud.com/ns">
+  <d:response>
+    <d:href>/remote.php/dav/calendars/u/personal/</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:resourcetype><d:collection/><c:calendar/></d:resourcetype>
+        <d:displayname>Privat</d:displayname>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+  <d:response>
+    <d:href>/remote.php/dav/calendars/u/groceries/</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:resourcetype><d:collection/><nc:deleted-calendar/></d:resourcetype>
+        <d:displayname>Einkauf</d:displayname>
+        <c:supported-calendar-component-set>
+          <c:comp name="VTODO"/>
+        </c:supported-calendar-component-set>
+        <nc:deleted-at>1753000000</nc:deleted-at>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+  <d:response>
+    <d:href>/remote.php/dav/calendars/u/club/</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:resourcetype><d:collection/><nc:deleted-calendar/></d:resourcetype>
+        <c:supported-calendar-component-set>
+          <c:comp name="VEVENT"/>
+        </c:supported-calendar-component-set>
+        <nc:deleted-at>1751000000</nc:deleted-at>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>
+"""
+
+
+def test_list_trash_includes_deleted_task_lists_and_calendars(service, dav_client):
+    _trash_server(dav_client, collections=_DELETED_COLLECTIONS_XML)
+
+    result = service.list_trash()
+
+    # Newest first, objects and collections mixed; a live collection is not listed.
+    assert [(i["id"], i["type"], i["title"]) for i in result] == [
+        ("groceries", "task list", "Einkauf"),
+        ("42.ics", "task", "Shopping"),
+        # Without a display name the collection id has to do.
+        ("club", "calendar", "club"),
+    ]
+    assert "list" not in result[0] and "calendar" not in result[0]
+
+
+def test_list_trash_names_the_list_of_an_object_instead_of_its_id(service, principal, dav_client):
+    principal.calendars.return_value = [
+        _make_calendar("Privat", "https://cloud.example.com/dav/calendars/u/personal/")
+    ]
+    _trash_server(dav_client)
+
+    assert service.list_trash()[0]["list"] == "Privat"
+
+
+def test_list_trash_names_a_deleted_list_an_object_came_from(service, dav_client):
+    _trash_server(
+        dav_client,
+        objects=_TRASHBIN_XML.replace(">personal<", ">groceries<"),
+        collections=_DELETED_COLLECTIONS_XML,
+    )
+
+    [task] = [i for i in service.list_trash() if i["type"] == "task"]
+
+    assert task["list"] == "Einkauf"
+
+
 def test_list_trash_not_available_translates_404_to_clean_error(service, dav_client):
     dav_client.request.return_value = _dav_response(404)
 
@@ -4085,45 +4633,129 @@ def test_list_trash_unexpected_status_raises_clean_error(service, dav_client):
 
 
 def test_restore_from_trash_moves_with_destination_header(service, dav_client):
-    dav_client.request.return_value = _dav_response(204)
+    moves = _trash_server(dav_client)
 
-    result = service.restore_from_trash("42.ics")
+    result = service.restore_from_trash(["42.ics"])
 
-    assert result is None
-    args, _ = dav_client.request.call_args
-    url, method, _, headers = args
-    assert url == "https://cloud.example.com/dav/calendars/u/trashbin/objects/42.ics"
-    assert method == "MOVE"
-    assert (
-        headers["Destination"]
-        == "https://cloud.example.com/dav/calendars/u/trashbin/restore/42.ics"
+    assert [(i["id"], i["title"], i["list"]) for i in result["items"]] == [
+        ("42.ics", "Shopping", "personal")
+    ]
+    assert "failed" not in result
+    assert moves == [
+        (
+            "https://cloud.example.com/dav/calendars/u/trashbin/objects/42.ics",
+            "https://cloud.example.com/dav/calendars/u/trashbin/restore/42.ics",
+        )
+    ]
+
+
+def test_restore_from_trash_brings_back_a_whole_list_and_an_object(service, principal, dav_client):
+    moves = _trash_server(dav_client, collections=_DELETED_COLLECTIONS_XML)
+
+    result = service.restore_from_trash(["groceries", "42.ics", "groceries"])
+
+    assert [(i["id"], i["type"]) for i in result["items"]] == [
+        ("groceries", "task list"),
+        ("42.ics", "task"),
+    ]
+    restore = "https://cloud.example.com/dav/calendars/u/trashbin/restore/"
+    assert moves == [
+        ("https://cloud.example.com/dav/calendars/u/groceries/", restore + "groceries"),
+        (
+            "https://cloud.example.com/dav/calendars/u/trashbin/objects/42.ics",
+            restore + "42.ics",
+        ),
+    ]
+
+
+def test_restore_from_trash_drops_the_cached_collections(service, principal, dav_client):
+    principal.calendars.return_value = [_make_calendar("Privat")]
+    _trash_server(dav_client)
+
+    service.restore_from_trash(["42.ics"])
+    service.list_task_lists()
+
+    assert principal.calendars.call_count == 2
+
+
+def test_restore_from_trash_reports_an_unknown_id_and_restores_the_rest(service, dav_client):
+    moves = _trash_server(dav_client)
+
+    result = service.restore_from_trash(["999.ics", "42.ics"])
+
+    assert [i["id"] for i in result["items"]] == ["42.ics"]
+    assert result["failed"] == [{"id": "999.ics", "error": "'999.ics' is not in the trash."}]
+    assert len(moves) == 1
+
+
+def test_restore_from_trash_says_when_every_id_failed(service, dav_client):
+    _trash_server(dav_client)
+
+    with pytest.raises(TaskMcpError, match=r"^All 2 failed\. .*'8\.ics'.*'9\.ics'"):
+        service.restore_from_trash(["8.ics", "9.ics"])
+
+
+def test_restore_from_trash_stops_on_a_call_wide_failure(service, dav_client):
+    moves = _trash_server(
+        dav_client,
+        collections=_DELETED_COLLECTIONS_XML,
+        move=caldav_client_module._http_errors.ConnectionError("reset"),
     )
+
+    with pytest.raises(ConnectionFailedError, match="Still to do: 42.ics, groceries"):
+        service.restore_from_trash(["42.ics", "groceries"])
+
+    assert len(moves) == 1
+
+
+def test_restore_from_trash_names_what_was_done_before_it_stopped(service, principal, dav_client):
+    principal.calendars.return_value = [_make_calendar("Privat")]
+    moves = _trash_server(dav_client, collections=_DELETED_COLLECTIONS_XML)
+    respond = dav_client.request.side_effect
+
+    def drop_the_second(url, method="", body="", headers=None, **kwargs):
+        if method == "MOVE" and moves:
+            raise caldav_client_module._http_errors.ConnectionError("reset")
+        return respond(url, method, body, headers, **kwargs)
+
+    dav_client.request.side_effect = drop_the_second
+
+    with pytest.raises(
+        ConnectionFailedError, match=r"1 of 2 were done \(groceries\)\. Still to do: 42\.ics"
+    ):
+        service.restore_from_trash(["groceries", "42.ics"])
+
+    # The restored list has to show up right away, not once the cache runs out.
+    service.list_task_lists()
+    assert principal.calendars.call_count == 2
 
 
 def test_restore_from_trash_not_found_raises_clean_error(service, dav_client):
-    dav_client.request.return_value = _dav_response(404)
+    moves = _trash_server(dav_client)
 
-    with pytest.raises(TaskMcpError, match="was not found in the trash bin"):
-        service.restore_from_trash("999.ics")
+    with pytest.raises(TaskMcpError, match="'999.ics' is not in the trash"):
+        service.restore_from_trash(["999.ics"])
+
+    assert moves == []
 
 
 def test_restore_from_trash_not_available_translates_405(service, dav_client):
     dav_client.request.return_value = _dav_response(405)
 
     with pytest.raises(TaskMcpError, match="not available on this server"):
-        service.restore_from_trash("42.ics")
+        service.restore_from_trash(["42.ics"])
 
 
 def test_restore_from_trash_unexpected_status_raises_clean_error(service, dav_client):
-    dav_client.request.return_value = _dav_response(500)
+    _trash_server(dav_client, move=500)
 
     with pytest.raises(TaskMcpError, match="HTTP 500"):
-        service.restore_from_trash("42.ics")
+        service.restore_from_trash(["42.ics"])
 
 
 def test_restore_from_trash_requires_id(service, dav_client):
-    with pytest.raises(TaskMcpError, match="id is required"):
-        service.restore_from_trash("")
+    with pytest.raises(TaskMcpError, match="ids must not be empty"):
+        service.restore_from_trash([])
 
 
 # ======================================================================
@@ -4184,7 +4816,7 @@ def test_export_calendar_merges_events_and_todos_into_one_vcalendar(service, pri
 
     result = service.export_calendar("Private")
 
-    assert result["calendar_name"] == "Private"
+    assert result["name"] == "Private"
     parsed = Calendar.from_ical(result["ics"])
     assert parsed.name == "VCALENDAR"
     assert str(parsed.get("version")) == "2.0"
@@ -4257,7 +4889,7 @@ def test_import_ics_saves_one_calendar_object_with_its_timezone(service, princip
 
     result = service.import_ics("Events", _ICS_WITH_TZ.format(uid="e1", summary="One"))
 
-    assert result == {"calendar_name": "Events", "imported": 1, "skipped": 0}
+    assert result == {"name": "Events", "imported": 1, "skipped": 0}
     calendar.save_event.assert_called_once()
     _, kwargs = calendar.save_event.call_args
     assert "BEGIN:VEVENT" in kwargs["ical"]
@@ -4287,7 +4919,7 @@ END:VCALENDAR
 
     result = service.import_ics("Events", ics)
 
-    assert result == {"calendar_name": "Events", "imported": 1, "skipped": 0}
+    assert result == {"name": "Events", "imported": 1, "skipped": 0}
     calendar.save_event.assert_called_once()
     _, kwargs = calendar.save_event.call_args
     assert kwargs["ical"].count("BEGIN:VEVENT") == 2
@@ -4308,7 +4940,7 @@ END:VCALENDAR
 
     result = service.import_ics("Events", ics)
 
-    assert result == {"calendar_name": "Events", "imported": 0, "skipped": 1}
+    assert result == {"name": "Events", "imported": 0, "skipped": 1}
     calendar.save_event.assert_not_called()
     calendar.save_todo.assert_not_called()
 
@@ -4333,7 +4965,7 @@ END:VCALENDAR
 
     result = service.import_ics("Events", ics)
 
-    assert result == {"calendar_name": "Events", "imported": 1, "skipped": 1}
+    assert result == {"name": "Events", "imported": 1, "skipped": 1}
     calendar.save_event.assert_called_once()
     calendar.save_todo.assert_not_called()
 
@@ -4353,7 +4985,7 @@ END:VCALENDAR
 
     result = service.import_ics("Tasks", ics)
 
-    assert result == {"calendar_name": "Tasks", "imported": 1, "skipped": 0}
+    assert result == {"name": "Tasks", "imported": 1, "skipped": 0}
     calendar.save_todo.assert_called_once()
     _, kwargs = calendar.save_todo.call_args
     assert "BEGIN:VTODO" in kwargs["ical"]
@@ -4460,7 +5092,6 @@ def test_list_task_lists_uses_batched_metadata_not_per_calendar_propfind(
     assert result == [
         {
             "name": "Personal",
-            "url": "https://cloud.example.com/dav/calendars/u/personal/",
             "read_only": None,
         }
     ]
@@ -4486,9 +5117,7 @@ def test_list_calendars_reads_color_from_batched_metadata(service, principal, da
     assert result == [
         {
             "name": "Work",
-            "url": "https://cloud.example.com/dav/calendars/u/work/",
             "color": "#FF0000FF",
-            "components": ["VEVENT"],
             "read_only": None,
         }
     ]
@@ -4545,9 +5174,7 @@ def test_supports_component_falls_back_when_calendar_absent_from_batch(
     assert result == [
         {
             "name": "External",
-            "url": "https://other.example.com/dav/feeds/holidays/",
             "color": None,
-            "components": ["VEVENT"],
             "read_only": None,
         }
     ]
@@ -4633,9 +5260,7 @@ def test_collection_renamed_server_side_stops_being_served_under_old_name_after_
     monkeypatch.setattr(caldav_client_module, "monotonic", lambda: fake_now)
     principal.calendars.return_value = [old]
 
-    assert service.list_task_lists() == [
-        {"name": "CSGO", "url": "https://cloud.example.com/dav/csgo/", "read_only": None}
-    ]
+    assert service.list_task_lists() == [{"name": "CSGO", "read_only": None}]
     assert principal.calendars.call_count == 1
 
     # Renamed server-side (outside this process) - same URL, new name.
@@ -4644,16 +5269,12 @@ def test_collection_renamed_server_side_stops_being_served_under_old_name_after_
 
     # Still inside the TTL window: the stale listing is reused.
     fake_now += caldav_client_module._COLLECTION_CACHE_TTL_SECONDS - 1
-    assert service.list_task_lists() == [
-        {"name": "CSGO", "url": "https://cloud.example.com/dav/csgo/", "read_only": None}
-    ]
+    assert service.list_task_lists() == [{"name": "CSGO", "read_only": None}]
     assert principal.calendars.call_count == 1
 
     # Past the TTL: the next access re-fetches and the rename is visible.
     fake_now += 2
-    assert service.list_task_lists() == [
-        {"name": "Esports-Archive", "url": "https://cloud.example.com/dav/csgo/", "read_only": None}
-    ]
+    assert service.list_task_lists() == [{"name": "Esports-Archive", "read_only": None}]
     assert principal.calendars.call_count == 2
 
 
@@ -4891,30 +5512,19 @@ def test_get_agenda_matches_list_events_and_list_tasks_for_duplicate_named_colle
     )
     assert {t["uid"] for t in agenda["tasks"]} == {t["uid"] for t in direct_tasks} == {"task-early"}
 
-    # get_agenda searches a wider day window to handle timezone edge cases,
-    # then filters the results.
+    # Both ask the server for exactly the same.
     calls = csgo_events.search.call_args_list
     assert len(calls) == 2
-    from datetime import timedelta
+    assert calls[0] == calls[1]
+    assert calls[0].kwargs["expand"] is True
 
-    assert calls[0].kwargs["start"] == calls[1].kwargs["start"] - timedelta(days=1)
-    assert calls[0].kwargs["end"] == calls[1].kwargs["end"] + timedelta(days=1)
-    assert calls[0].kwargs["expand"] is True and calls[1].kwargs["expand"] is True
-
-    # get_agenda (unlike list_events/list_tasks) adds source_url, naming the
-    # exact collection each entry came from - what makes a duplicate-named
-    # collection's entries traceable instead of a guess.
+    # Every entry names its collection, and no address of it.
     for event in agenda["events"]:
         assert event["calendar"] == "CSGO"
-        assert event["source_url"] == "https://cloud.example.com/dav/csgo-events/"
+        assert "source_url" not in event
     for task in agenda["tasks"]:
         assert task["list"] == "CSGO"
-        assert task["source_url"] == "https://cloud.example.com/dav/csgo-tasks/"
-
-    # source_url is agenda-only - list_events/list_tasks keep their existing
-    # return shape.
-    assert all("source_url" not in e for e in direct_events)
-    assert all("source_url" not in t for t in direct_tasks)
+        assert "source_url" not in task
 
     # Every event UID get_agenda returned really exists in the named
     # calendar's own export - not a phantom. (export_calendar resolves a
@@ -5046,53 +5656,74 @@ def test_get_agenda_recovers_from_a_404_mid_call_under_the_frozen_ttl(
 
 
 # ======================================================================
-# move_event / move_task (move operations)
+# move_events / move_tasks (move operations)
 # ======================================================================
 
 
-def _hierarchy_todo(uid: str, summary: str, parent: str | None = None) -> MagicMock:
-    """A calendar object standing in for one VTODO, as `calendar.todos()` yields them.
-
-    `parent` writes the `RELATED-TO;RELTYPE=PARENT` that makes the task a
-    subtask - the property `move_task`'s orphan check reads.
-    """
-    todo = Todo()
-    todo.add("uid", uid)
-    todo.add("summary", summary)
-    if parent is not None:
-        todo.add("related-to", parent, parameters={"RELTYPE": "PARENT"})
-    obj = MagicMock()
-    obj.icalendar_component = todo
+def _source_task(uid: str, parent: str | None = None, title: str = "Task") -> MagicMock:
+    """A real task in the source list; `parent` makes it a subtask."""
+    obj = _task_obj(uid, title=title, parent_task=parent)
+    obj.url = f"https://cloud.example.com/dav/source/{uid}.ics"
     return obj
 
 
-def test_move_task_happy_path_caldav_move(service, principal, mock_dav_client):
-    source = _make_calendar(
-        "SourceList", url="https://cloud.example.com/dav/source/", components=["VTODO"]
-    )
-    target = _make_calendar(
-        "TargetList", url="https://cloud.example.com/dav/target/", components=["VTODO"]
-    )
+def _source_event(uid: str) -> MagicMock:
+    """A real event in the source calendar."""
+    obj = _make_event_obj(_make_vevent(uid))
+    obj.url = f"https://cloud.example.com/dav/source_cal/{uid}.ics"
+    return obj
+
+
+def _parent_of(obj: MagicMock) -> str | None:
+    return mapping.extract_parent_uid(obj.icalendar_component)
+
+
+def _move_server(
+    principal, mock_dav_client, *tasks: MagicMock, in_target: tuple[MagicMock, ...] = ()
+) -> tuple[MagicMock, MagicMock]:
+    """ "SourceList" and "TargetList" holding these tasks, where a MOVE really moves."""
+    source = _make_calendar("SourceList", url="https://cloud.example.com/dav/source/")
+    target = _make_calendar("TargetList", url="https://cloud.example.com/dav/target/")
     principal.calendars.return_value = [source, target]
+    here = {str(obj.icalendar_component["uid"]): obj for obj in tasks}
+    there = {str(obj.icalendar_component["uid"]): obj for obj in in_target}
 
-    todo_obj = MagicMock()
-    todo_obj.url = "https://cloud.example.com/dav/source/task1.ics"
-    source.get_todo_by_uid.return_value = todo_obj
-    source.todos.return_value = []
-    target.todos.return_value = [_hierarchy_todo("task1", "Test task")]
+    def holding(calendar: MagicMock, store: dict[str, MagicMock]) -> None:
+        def get(uid: str) -> MagicMock:
+            if uid not in store:
+                raise caldav_error.NotFoundError()
+            return store[uid]
 
-    mock_dav_client.return_value.request.return_value = SimpleNamespace(status=201)
+        calendar.get_todo_by_uid.side_effect = get
+        calendar.todos.side_effect = lambda **kwargs: list(store.values())
 
-    result = service.move_task("SourceList", "task1", "TargetList")
+    holding(source, here)
+    holding(target, there)
 
-    assert result == {
-        "uid": "task1",
-        "from": "SourceList",
-        "to": "TargetList",
-        "method": "MOVE",
-        "orphaned_subtask_links": [],
-    }
-    assert mock_dav_client.return_value.request.call_args_list[-1] == (
+    def respond(url, method="", body="", headers=None, **kwargs):
+        if method != "MOVE":
+            return SimpleNamespace(status=207, tree=None)
+        uid = url.rsplit("/", 1)[-1].removesuffix(".ics")
+        there[uid] = here.pop(uid)
+        there[uid].url = headers["Destination"]
+        return SimpleNamespace(status=201)
+
+    mock_dav_client.return_value.request.side_effect = respond
+    return source, target
+
+
+def _moved_uids(mock_dav_client) -> list[str]:
+    return [c.args[0].rsplit("/", 1)[-1][:-4] for c in _move_requests(mock_dav_client)]
+
+
+def test_move_task_happy_path_caldav_move(service, principal, mock_dav_client):
+    source, target = _move_server(principal, mock_dav_client, _source_task("task1"))
+
+    result = service.move_tasks("SourceList", ["task1"], "TargetList")
+
+    assert [(t["uid"], t["list"]) for t in result["tasks"]] == [("task1", "TargetList")]
+    assert "failed" not in result
+    assert _move_requests(mock_dav_client)[-1] == (
         (
             "https://cloud.example.com/dav/source/task1.ics",
             "MOVE",
@@ -5101,6 +5732,7 @@ def test_move_task_happy_path_caldav_move(service, principal, mock_dav_client):
         ),
         {},
     )
+    target.save_todo.assert_not_called()
 
 
 def test_move_event_happy_path_caldav_move(service, principal, mock_dav_client):
@@ -5112,20 +5744,18 @@ def test_move_event_happy_path_caldav_move(service, principal, mock_dav_client):
     )
     principal.calendars.return_value = [source, target]
 
-    event_obj = MagicMock()
-    event_obj.url = "https://cloud.example.com/dav/source_cal/event1.ics"
+    event_obj = _source_event("event1")
     source.event_by_uid.return_value = event_obj
 
     mock_dav_client.return_value.request.return_value = SimpleNamespace(status=204)
 
-    result = service.move_event("SourceCalendar", "event1", "TargetCalendar")
+    result = service.move_events("SourceCalendar", ["event1"], "TargetCalendar")
 
-    assert result == {
-        "uid": "event1",
-        "from": "SourceCalendar",
-        "to": "TargetCalendar",
-        "method": "MOVE",
-    }
+    assert [(e["uid"], e["calendar"]) for e in result["events"]] == [("event1", "TargetCalendar")]
+    assert "failed" not in result
+    # Events have no hierarchy, so their calendar is not read as a whole.
+    source.todos.assert_not_called()
+    source.events.assert_not_called()
     assert mock_dav_client.return_value.request.call_args_list[-1] == (
         (
             "https://cloud.example.com/dav/source_cal/event1.ics",
@@ -5143,11 +5773,14 @@ def test_move_event_happy_path_caldav_move(service, principal, mock_dav_client):
 def _readback(vcal: Calendar) -> MagicMock:
     """A target read-back that carries the same calendar object as the source.
 
-    `_move_object` compares the instances it wrote against the ones it reads
+    `_move_one` compares the instances it wrote against the ones it reads
     back, so a bare MagicMock would make that check pass vacuously.
     """
     copied = MagicMock()
     copied.icalendar_instance = Calendar.from_ical(vcal.to_ical())
+    copied.icalendar_component = next(
+        c for c in copied.icalendar_instance.subcomponents if c.name != "VTIMEZONE"
+    )
     return copied
 
 
@@ -5161,8 +5794,7 @@ def test_move_task_rejection_statuses_fallback(service, principal, mock_dav_clie
     )
     principal.calendars.return_value = [source, target]
 
-    todo_obj = MagicMock()
-    todo_obj.url = "https://cloud.example.com/dav/source/task1.ics"
+    todo_obj = _source_task("task1")
     vcal = Calendar()
     vcal.add("prodid", "-//test//EN")
     vcal.add("version", "2.0")
@@ -5174,19 +5806,11 @@ def test_move_task_rejection_statuses_fallback(service, principal, mock_dav_clie
     source.get_todo_by_uid.return_value = todo_obj
 
     target.get_todo_by_uid.side_effect = [caldav_error.NotFoundError(), _readback(vcal)]
-    source.todos.return_value = []
-    target.todos.return_value = [_hierarchy_todo("task1", "Test task")]
     mock_dav_client.return_value.request.return_value = SimpleNamespace(status=status)
 
-    result = service.move_task("SourceList", "task1", "TargetList")
+    result = service.move_tasks("SourceList", ["task1"], "TargetList")
 
-    assert result == {
-        "uid": "task1",
-        "from": "SourceList",
-        "to": "TargetList",
-        "method": "copied",
-        "orphaned_subtask_links": [],
-    }
+    assert [(t["uid"], t["list"]) for t in result["tasks"]] == [("task1", "TargetList")]
     target.save_todo.assert_called_once()
     service._client.delete.assert_called_once_with(str(todo_obj.url))
 
@@ -5201,8 +5825,7 @@ def test_move_event_rejection_statuses_fallback(service, principal, mock_dav_cli
     )
     principal.calendars.return_value = [source, target]
 
-    event_obj = MagicMock()
-    event_obj.url = "https://cloud.example.com/dav/source_cal/event1.ics"
+    event_obj = _source_event("event1")
     vcal = Calendar()
     vcal.add("prodid", "-//test//EN")
     vcal.add("version", "2.0")
@@ -5216,14 +5839,9 @@ def test_move_event_rejection_statuses_fallback(service, principal, mock_dav_cli
     target.event_by_uid.side_effect = [caldav_error.NotFoundError(), _readback(vcal)]
     mock_dav_client.return_value.request.return_value = SimpleNamespace(status=status)
 
-    result = service.move_event("SourceCalendar", "event1", "TargetCalendar")
+    result = service.move_events("SourceCalendar", ["event1"], "TargetCalendar")
 
-    assert result == {
-        "uid": "event1",
-        "from": "SourceCalendar",
-        "to": "TargetCalendar",
-        "method": "copied",
-    }
+    assert [(e["uid"], e["calendar"]) for e in result["events"]] == [("event1", "TargetCalendar")]
     target.save_event.assert_called_once()
     service._client.delete.assert_called_once_with(str(event_obj.url))
 
@@ -5237,12 +5855,11 @@ def test_move_fallback_ordering_save_before_delete(service, principal, mock_dav_
     )
     principal.calendars.return_value = [source, target]
 
-    todo_obj = MagicMock()
-    todo_obj.url = "https://cloud.example.com/dav/source/task1.ics"
+    todo_obj = _source_task("task1")
     todo_obj.icalendar_instance = Calendar()
     source.get_todo_by_uid.return_value = todo_obj
 
-    target.get_todo_by_uid.side_effect = [caldav_error.NotFoundError(), MagicMock()]
+    target.get_todo_by_uid.side_effect = [caldav_error.NotFoundError(), _source_task("task1")]
     mock_dav_client.return_value.request.return_value = SimpleNamespace(status=405)
 
     calls: list[str] = []
@@ -5254,7 +5871,7 @@ def test_move_fallback_ordering_save_before_delete(service, principal, mock_dav_
 
     service._client.delete.side_effect = record_delete
 
-    service.move_task("SourceList", "task1", "TargetList")
+    service.move_tasks("SourceList", ["task1"], "TargetList")
 
     assert calls == ["save_todo", "delete"]
 
@@ -5268,17 +5885,16 @@ def test_move_fallback_write_fails_source_survives(service, principal, mock_dav_
     )
     principal.calendars.return_value = [source, target]
 
-    todo_obj = MagicMock()
-    todo_obj.url = "https://cloud.example.com/dav/source/task1.ics"
+    todo_obj = _source_task("task1")
     todo_obj.icalendar_instance = Calendar()
     source.get_todo_by_uid.return_value = todo_obj
 
-    target.get_todo_by_uid.side_effect = [caldav_error.NotFoundError(), MagicMock()]
+    target.get_todo_by_uid.side_effect = [caldav_error.NotFoundError(), _source_task("task1")]
     target.save_todo.side_effect = Exception("Write failed")
     mock_dav_client.return_value.request.return_value = SimpleNamespace(status=405)
 
     with pytest.raises(TaskMcpError, match="left untouched"):
-        service.move_task("SourceList", "task1", "TargetList")
+        service.move_tasks("SourceList", ["task1"], "TargetList")
 
     assert_not_deleted(service, todo_obj)
 
@@ -5292,17 +5908,16 @@ def test_move_fallback_delete_fails_names_both_collections(service, principal, m
     )
     principal.calendars.return_value = [source, target]
 
-    todo_obj = MagicMock()
-    todo_obj.url = "https://cloud.example.com/dav/source/task1.ics"
+    todo_obj = _source_task("task1")
     todo_obj.icalendar_instance = Calendar()
     service._client.delete.side_effect = Exception("Delete failed")
     source.get_todo_by_uid.return_value = todo_obj
 
-    target.get_todo_by_uid.side_effect = [caldav_error.NotFoundError(), MagicMock()]
+    target.get_todo_by_uid.side_effect = [caldav_error.NotFoundError(), _source_task("task1")]
     mock_dav_client.return_value.request.return_value = SimpleNamespace(status=403)
 
     with pytest.raises(TaskMcpError) as exc_info:
-        service.move_task("SourceList", "task1", "TargetList")
+        service.move_tasks("SourceList", ["task1"], "TargetList")
 
     msg = str(exc_info.value)
     assert "SourceList" in msg
@@ -5319,196 +5934,176 @@ def test_move_target_does_not_support_component(service, principal, mock_dav_cli
     principal.calendars.return_value = [source, target]
 
     with pytest.raises(TaskMcpError, match="does not accept tasks"):
-        service.move_task("SourceList", "task1", "Personal")
+        service.move_tasks("SourceList", ["task1"], "Personal")
 
     source.get_todo_by_uid.assert_not_called()
 
     with pytest.raises(TaskMcpError, match="does not accept events"):
-        service.move_event("Personal", "event1", "SourceList")
+        service.move_events("Personal", ["event1"], "SourceList")
 
 
-def test_move_task_reports_moved_subtask_left_without_its_parent(
+def test_move_source_equals_target_noop(service, principal, mock_dav_client):
+    task = _source_task("task1")
+    source, _ = _move_server(principal, mock_dav_client, task)
+
+    result = service.move_tasks("SourceList", ["task1"], "SourceList")
+
+    assert [(t["uid"], t["list"]) for t in result["tasks"]] == [("task1", "SourceList")]
+    assert _move_requests(mock_dav_client) == []
+    source.save_todo.assert_not_called()
+    task.save.assert_not_called()
+
+
+def test_move_task_drops_a_parent_that_is_left_behind(service, principal, mock_dav_client):
+    """Nextcloud Tasks looks for a parent in the same list only."""
+    parent = _source_task("parent1", title="Projekt")
+    child = _source_task("task1", parent="parent1", title="Subtask")
+    _move_server(principal, mock_dav_client, parent, child)
+
+    result = service.move_tasks("SourceList", ["task1"], "TargetList")
+
+    assert _moved_uids(mock_dav_client) == ["task1"]
+    assert result["tasks"][0]["parent_uid"] is None
+    assert _parent_of(child) is None
+    child.save.assert_called_once()
+    parent.save.assert_not_called()
+
+
+def test_move_task_keeps_a_parent_that_is_already_in_the_target(
     service, principal, mock_dav_client
 ):
-    source, target = _move_task_calendars(principal, mock_dav_client)
-    # The parent stays behind; only the subtask moves.
-    source.todos.return_value = [_hierarchy_todo("parent1", "Projekt")]
-    target.todos.return_value = [_hierarchy_todo("task1", "Subtask", parent="parent1")]
+    child = _source_task("task1", parent="parent1")
+    _move_server(principal, mock_dav_client, child, in_target=(_source_task("parent1"),))
 
-    result = service.move_task("SourceList", "task1", "TargetList")
+    result = service.move_tasks("SourceList", ["task1"], "TargetList")
 
-    assert result["orphaned_subtask_links"] == [
-        {
-            "uid": "task1",
-            "title": "Subtask",
-            "list": "TargetList",
-            "fehlende_parent_uid": "parent1",
-        }
-    ]
+    assert result["tasks"][0]["parent_uid"] == "parent1"
+    child.save.assert_not_called()
 
 
-def test_move_task_reports_subtasks_left_behind_by_their_parent(
+@pytest.mark.parametrize("named", [["task1"], ["task1", "child1"]])
+def test_move_refuses_subtasks_that_are_not_named(service, principal, mock_dav_client, named):
+    """Every level counts: the grandchild is as much in the way as the child."""
+    _move_server(
+        principal,
+        mock_dav_client,
+        _source_task("task1", title="Projekt"),
+        _source_task("child1", parent="task1", title="First step"),
+        _source_task("grandchild", parent="child1", title="Detail"),
+    )
+
+    with pytest.raises(InvalidTaskDataError, match="Nothing was moved") as exc_info:
+        service.move_tasks("SourceList", named, "TargetList")
+
+    assert "'Detail' (grandchild)" in str(exc_info.value)
+    assert "with_subtasks" in str(exc_info.value)
+    assert _move_requests(mock_dav_client) == []
+
+
+def test_move_with_subtasks_takes_the_whole_tree_and_keeps_its_parents(
     service, principal, mock_dav_client
 ):
-    source, target = _move_task_calendars(principal, mock_dav_client)
-    # Two subtasks stay behind, pointing at the parent that just left. The
-    # unrelated task in the same list is not reported.
-    source.todos.return_value = [
-        _hierarchy_todo("child1", "First step", parent="task1"),
-        _hierarchy_todo("child2", "Second step", parent="task1"),
-        _hierarchy_todo("fremd", "Unbeteiligt"),
+    tasks = [
+        _source_task("task1"),
+        _source_task("child1", parent="task1"),
+        _source_task("grandchild", parent="child1"),
+        _source_task("unrelated"),
     ]
-    target.todos.return_value = [_hierarchy_todo("task1", "Projekt")]
+    _move_server(principal, mock_dav_client, *tasks)
 
-    result = service.move_task("SourceList", "task1", "TargetList")
+    result = service.move_tasks("SourceList", ["task1"], "TargetList", with_subtasks=True)
 
-    assert result["orphaned_subtask_links"] == [
-        {
-            "uid": "child1",
-            "title": "First step",
-            "list": "SourceList",
-            "fehlende_parent_uid": "task1",
-        },
-        {
-            "uid": "child2",
-            "title": "Second step",
-            "list": "SourceList",
-            "fehlende_parent_uid": "task1",
-        },
-    ]
+    # Parents move first, so each subtask finds its parent already there.
+    assert _moved_uids(mock_dav_client) == ["task1", "child1", "grandchild"]
+    assert [t["parent_uid"] for t in result["tasks"]] == [None, "task1", "child1"]
+    for task in tasks:
+        task.save.assert_not_called()
 
 
-def test_move_task_reports_nothing_when_the_parent_is_already_in_the_target(
+def test_move_keeps_subtasks_with_a_parent_that_could_not_be_moved(
     service, principal, mock_dav_client
 ):
-    source, target = _move_task_calendars(principal, mock_dav_client)
-    # The parent was moved first, so the subtask arrives next to it: the
-    # RELATED-TO resolves in its new list and nothing is orphaned.
-    source.todos.return_value = []
-    target.todos.return_value = [
-        _hierarchy_todo("parent1", "Projekt"),
-        _hierarchy_todo("task1", "Subtask", parent="parent1"),
-    ]
+    """Moving them anyway would tear the family apart for good."""
+    child = _source_task("child1", parent="task1")
+    _move_server(
+        principal,
+        mock_dav_client,
+        _source_task("task1"),
+        child,
+        _source_task("grandchild", parent="child1"),
+        _source_task("other"),
+    )
+    move = mock_dav_client.return_value.request.side_effect
 
-    result = service.move_task("SourceList", "task1", "TargetList")
+    def refuse_the_parent(url, method="", body="", headers=None, **kwargs):
+        if method == "MOVE" and "task1" in str(url):
+            return SimpleNamespace(status=423)
+        return move(url, method, body, headers, **kwargs)
 
-    assert result["orphaned_subtask_links"] == []
+    mock_dav_client.return_value.request.side_effect = refuse_the_parent
+
+    result = service.move_tasks("SourceList", ["task1", "other"], "TargetList", with_subtasks=True)
+
+    assert [t["uid"] for t in result["tasks"]] == ["other"]
+    assert [f["uid"] for f in result["failed"]] == ["task1", "child1", "grandchild"]
+    assert "because its parent 'task1' could not be moved" in result["failed"][1]["error"]
+    assert _parent_of(child) == "task1"
+    child.save.assert_not_called()
 
 
-def test_move_task_orphan_check_ignores_a_task_it_cannot_read(service, principal, mock_dav_client):
-    source, target = _move_task_calendars(principal, mock_dav_client)
+def test_move_orders_named_parents_before_their_subtasks(service, principal, mock_dav_client):
+    _move_server(
+        principal,
+        mock_dav_client,
+        _source_task("task1"),
+        _source_task("child1", parent="task1"),
+    )
+
+    service.move_tasks("SourceList", ["child1", "task1"], "TargetList")
+
+    assert _moved_uids(mock_dav_client) == ["task1", "child1"]
+
+
+@pytest.mark.parametrize(("named", "with_subtasks"), [(["a", "b"], False), (["a"], True)])
+def test_move_copes_with_a_hierarchy_with_a_loop(
+    service, principal, mock_dav_client, named, with_subtasks
+):
+    _move_server(
+        principal,
+        mock_dav_client,
+        _source_task("a", parent="b"),
+        _source_task("b", parent="a"),
+    )
+
+    result = service.move_tasks("SourceList", named, "TargetList", with_subtasks=with_subtasks)
+
+    assert sorted(t["uid"] for t in result["tasks"]) == ["a", "b"]
+    assert "failed" not in result
+
+
+def test_move_ignores_a_task_it_cannot_read_in_the_hierarchy(service, principal, mock_dav_client):
+    source, _ = _move_server(principal, mock_dav_client, _source_task("task1"))
     broken = MagicMock()
     type(broken).icalendar_component = PropertyMock(side_effect=ValueError("garbage"))
     no_uid = MagicMock()
     no_uid.icalendar_component = Todo()
-    source.todos.return_value = [
-        broken,
-        no_uid,
-        _hierarchy_todo("child1", "First step", parent="task1"),
-    ]
-    target.todos.return_value = [_hierarchy_todo("task1", "Projekt")]
+    child = _source_task("child1", parent="task1")
+    source.todos.side_effect = lambda **kwargs: [broken, no_uid, child]
 
-    result = service.move_task("SourceList", "task1", "TargetList")
-
-    # One unreadable VTODO does not cost the whole warning.
-    assert [entry["uid"] for entry in result["orphaned_subtask_links"]] == ["child1"]
+    # One unreadable VTODO costs neither the call nor the sight of the subtask.
+    with pytest.raises(InvalidTaskDataError, match="child1"):
+        service.move_tasks("SourceList", ["task1"], "TargetList")
 
 
-def test_move_task_reports_none_when_the_orphan_check_fails(
-    service, principal, mock_dav_client, caplog
-):
-    source, target = _move_task_calendars(principal, mock_dav_client)
+def test_move_does_nothing_when_the_hierarchy_cannot_be_read(service, principal, mock_dav_client):
+    """Without it a parent could be split from its subtasks unnoticed."""
+    source, _ = _move_server(principal, mock_dav_client, _source_task("task1"))
     source.todos.side_effect = caldav_error.DAVError("listing failed")
 
-    with caplog.at_level(logging.WARNING):
-        result = service.move_task("SourceList", "task1", "TargetList")
+    with pytest.raises(TaskMcpError):
+        service.move_tasks("SourceList", ["task1"], "TargetList")
 
-    # The move itself succeeded - only the follow-up check did not run, and
-    # "could not tell" must not read as "no orphaned links".
-    assert result["method"] == "MOVE"
-    assert result["orphaned_subtask_links"] is None
-    assert "orphaned subtask links" in caplog.text
-
-
-def test_move_event_result_has_no_orphan_field(service, principal, mock_dav_client):
-    """The hierarchy warning is a task notion; move_event's shape is unchanged."""
-    source = _make_calendar(
-        "SourceCalendar", url="https://cloud.example.com/dav/source_cal/", components=["VEVENT"]
-    )
-    target = _make_calendar(
-        "TargetCalendar", url="https://cloud.example.com/dav/target_cal/", components=["VEVENT"]
-    )
-    principal.calendars.return_value = [source, target]
-    event_obj = MagicMock()
-    event_obj.url = "https://cloud.example.com/dav/source_cal/event1.ics"
-    source.event_by_uid.return_value = event_obj
-    mock_dav_client.return_value.request.return_value = SimpleNamespace(status=201)
-
-    result = service.move_event("SourceCalendar", "event1", "TargetCalendar")
-
-    assert "orphaned_subtask_links" not in result
-    source.todos.assert_not_called()
-
-
-def test_move_source_equals_target_noop(service, principal, mock_dav_client):
-    source = _make_calendar(
-        "SourceList", url="https://cloud.example.com/dav/source/", components=["VTODO"]
-    )
-    principal.calendars.return_value = [source]
-
-    source.todos.return_value = [_hierarchy_todo("task1", "Test task")]
-
-    res = service.move_task("SourceList", "task1", "SourceList")
-
-    assert res == {
-        "uid": "task1",
-        "from": "SourceList",
-        "to": "SourceList",
-        "method": "MOVE",
-        "orphaned_subtask_links": [],
-    }
-    # The move itself is a no-op and never touches the object...
-    source.get_todo_by_uid.assert_not_called()
-
-
-def test_move_task_same_list_still_checks_a_parent_it_re_pointed(
-    service, principal, mock_dav_client
-):
-    """A same-list call moves nothing, but its hierarchy argument can still
-    point the task at a parent that lives in another list - so the scan is not
-    simply skipped for it."""
-    source = _make_calendar(
-        "SourceList", url="https://cloud.example.com/dav/source/", components=["VTODO"]
-    )
-    principal.calendars.return_value = [source]
-
-    todo = Todo()
-    todo.add("uid", "task1")
-    todo.add("summary", "Task")
-    instance = Calendar()
-    instance.add_component(todo)
-    todo_obj = MagicMock()
-    todo_obj.icalendar_component = todo
-    todo_obj.icalendar_instance = instance
-    source.get_todo_by_uid.return_value = todo_obj
-    # After the re-parent the task points at a UID this list does not hold, and
-    # the subtask beside it is still nested under a parent that never left.
-    source.todos.return_value = [
-        _hierarchy_todo("task1", "Task", parent="fremde-list-uid"),
-        _hierarchy_todo("child1", "Subtask", parent="task1"),
-    ]
-
-    res = service.move_task("SourceList", "task1", "SourceList", parent_task="fremde-list-uid")
-
-    assert res["hierarchy"] == "set"
-    assert res["orphaned_subtask_links"] == [
-        {
-            "uid": "task1",
-            "title": "Task",
-            "list": "SourceList",
-            "fehlende_parent_uid": "fremde-list-uid",
-        }
-    ]
+    assert _move_requests(mock_dav_client) == []
 
 
 def test_move_unknown_target_or_uid(service, principal):
@@ -5518,7 +6113,7 @@ def test_move_unknown_target_or_uid(service, principal):
     principal.calendars.return_value = [source]
 
     with pytest.raises(TaskListNotFoundError):
-        service.move_task("SourceList", "task1", "UnknownTarget")
+        service.move_tasks("SourceList", ["task1"], "UnknownTarget")
 
     service._calendar_cache.clear()
     service._collections = None
@@ -5532,7 +6127,7 @@ def test_move_unknown_target_or_uid(service, principal):
     target.get_todo_by_uid.side_effect = caldav_error.NotFoundError()
 
     with pytest.raises(TaskNotFoundError):
-        service.move_task("SourceList", "unknown_uid", "TargetList")
+        service.move_tasks("SourceList", ["unknown_uid"], "TargetList")
 
     service._calendar_cache.clear()
     service._collections = None
@@ -5545,12 +6140,12 @@ def test_move_unknown_target_or_uid(service, principal):
     principal.calendars.return_value = [source_cal, target_cal]
 
     with pytest.raises(CalendarNotFoundError):
-        service.move_event("SourceCal", "event1", "UnknownTarget")
+        service.move_events("SourceCal", ["event1"], "UnknownTarget")
 
     source_cal.event_by_uid.side_effect = caldav_error.NotFoundError()
     target_cal.event_by_uid.side_effect = caldav_error.NotFoundError()
     with pytest.raises(EventNotFoundError):
-        service.move_event("SourceCal", "unknown_uid", "TargetCal")
+        service.move_events("SourceCal", ["unknown_uid"], "TargetCal")
 
 
 def test_move_target_already_exists_move_412(service, principal, mock_dav_client):
@@ -5569,7 +6164,7 @@ def test_move_target_already_exists_move_412(service, principal, mock_dav_client
     mock_dav_client.return_value.request.return_value = SimpleNamespace(status=412)
 
     with pytest.raises(TaskMcpError, match="already exists"):
-        service.move_task("SourceList", "task1", "TargetList")
+        service.move_tasks("SourceList", ["task1"], "TargetList")
 
 
 def test_move_target_already_exists_fallback(service, principal, mock_dav_client):
@@ -5589,7 +6184,7 @@ def test_move_target_already_exists_fallback(service, principal, mock_dav_client
     target.get_todo_by_uid.return_value = MagicMock()
 
     with pytest.raises(TaskMcpError, match="already exists"):
-        service.move_task("SourceList", "task1", "TargetList")
+        service.move_tasks("SourceList", ["task1"], "TargetList")
 
 
 def test_move_preserves_all_icalendar_properties(service, principal, mock_dav_client):
@@ -5631,9 +6226,9 @@ def test_move_preserves_all_icalendar_properties(service, principal, mock_dav_cl
     target.event_by_uid.side_effect = [caldav_error.NotFoundError(), _readback(vcal)]
     mock_dav_client.return_value.request.return_value = SimpleNamespace(status=405)
 
-    res = service.move_event("SourceCalendar", "complex-event-uid-999", "TargetCalendar")
+    res = service.move_events("SourceCalendar", ["complex-event-uid-999"], "TargetCalendar")
 
-    assert res["method"] == "copied"
+    assert [e["uid"] for e in res["events"]] == ["complex-event-uid-999"]
     target.save_event.assert_called_once()
     _, kwargs = target.save_event.call_args
     saved_ics = kwargs["ical"]
@@ -5660,19 +6255,18 @@ def test_move_falls_back_when_server_forbids_move(service, principal, mock_dav_c
     )
     principal.calendars.return_value = [source, target]
 
-    todo_obj = MagicMock()
-    todo_obj.url = "https://cloud.example.com/dav/source/task1.ics"
+    todo_obj = _source_task("task1")
     todo_obj.icalendar_instance = Calendar()
     source.get_todo_by_uid.return_value = todo_obj
 
-    target.get_todo_by_uid.side_effect = [caldav_error.NotFoundError(), MagicMock()]
+    target.get_todo_by_uid.side_effect = [caldav_error.NotFoundError(), _source_task("task1")]
     error = caldav_error.AuthorizationError()
     error.reason = "Forbidden"
     mock_dav_client.return_value.request.side_effect = error
 
-    result = service.move_task("SourceList", "task1", "TargetList")
+    result = service.move_tasks("SourceList", ["task1"], "TargetList")
 
-    assert result["method"] == "copied"
+    assert [t["uid"] for t in result["tasks"]] == ["task1"]
     target.save_todo.assert_called_once()
     service._client.delete.assert_called_once_with(str(todo_obj.url))
 
@@ -5687,8 +6281,7 @@ def test_move_rejects_bad_credentials_instead_of_copying(service, principal, moc
     )
     principal.calendars.return_value = [source, target]
 
-    todo_obj = MagicMock()
-    todo_obj.url = "https://cloud.example.com/dav/source/task1.ics"
+    todo_obj = _source_task("task1")
     source.get_todo_by_uid.return_value = todo_obj
 
     error = caldav_error.AuthorizationError()
@@ -5696,7 +6289,7 @@ def test_move_rejects_bad_credentials_instead_of_copying(service, principal, moc
     mock_dav_client.return_value.request.side_effect = error
 
     with pytest.raises(AuthenticationFailedError):
-        service.move_task("SourceList", "task1", "TargetList")
+        service.move_tasks("SourceList", ["task1"], "TargetList")
 
     target.save_todo.assert_not_called()
     assert_not_deleted(service, todo_obj)
@@ -5714,8 +6307,7 @@ def test_move_fallback_keeps_original_when_copy_cannot_be_verified(
     )
     principal.calendars.return_value = [source, target]
 
-    todo_obj = MagicMock()
-    todo_obj.url = "https://cloud.example.com/dav/source/task1.ics"
+    todo_obj = _source_task("task1")
     todo_obj.icalendar_instance = Calendar()
     source.get_todo_by_uid.return_value = todo_obj
 
@@ -5728,7 +6320,7 @@ def test_move_fallback_keeps_original_when_copy_cannot_be_verified(
     mock_dav_client.return_value.request.return_value = SimpleNamespace(status=405)
 
     with pytest.raises(TaskMcpError, match="could not read"):
-        service.move_task("SourceList", "task1", "TargetList")
+        service.move_tasks("SourceList", ["task1"], "TargetList")
 
     target.save_todo.assert_called_once()
     assert_not_deleted(service, todo_obj)
@@ -5790,7 +6382,7 @@ def test_move_fallback_keeps_original_when_override_instance_is_missing(
     mock_dav_client.return_value.request.return_value = SimpleNamespace(status=405)
 
     with pytest.raises(TaskMcpError) as exc_info:
-        service.move_event("SourceCalendar", "series-1", "TargetCalendar")
+        service.move_events("SourceCalendar", ["series-1"], "TargetCalendar")
 
     msg = str(exc_info.value)
     assert "1 of 2 instances are missing" in msg
@@ -5811,14 +6403,13 @@ def test_move_fallback_deletes_original_when_all_instances_arrived(
     event_obj.icalendar_instance = _recurring_event_vcal(with_override=True)
     source.event_by_uid.return_value = event_obj
 
-    copied = MagicMock()
-    copied.icalendar_instance = _recurring_event_vcal(with_override=True)
+    copied = _readback(_recurring_event_vcal(with_override=True))
     target.event_by_uid.side_effect = [caldav_error.NotFoundError(), copied]
     mock_dav_client.return_value.request.return_value = SimpleNamespace(status=405)
 
-    result = service.move_event("SourceCalendar", "series-1", "TargetCalendar")
+    result = service.move_events("SourceCalendar", ["series-1"], "TargetCalendar")
 
-    assert result["method"] == "copied"
+    assert [e["uid"] for e in result["events"]] == ["series-1"]
     service._client.delete.assert_called_once_with(str(event_obj.url))
 
 
@@ -5836,15 +6427,14 @@ def test_move_transport_failure_during_move_touches_nothing(service, principal, 
     )
     principal.calendars.return_value = [source, target]
 
-    todo_obj = MagicMock()
-    todo_obj.url = "https://cloud.example.com/dav/source/task1.ics"
+    todo_obj = _source_task("task1")
     todo_obj.icalendar_instance = Calendar()
     source.get_todo_by_uid.return_value = todo_obj
 
     mock_dav_client.return_value.request.side_effect = ConnectionError("connection reset")
 
     with pytest.raises(TaskMcpError):
-        service.move_task("SourceList", "task1", "TargetList")
+        service.move_tasks("SourceList", ["task1"], "TargetList")
 
     target.save_todo.assert_not_called()
     assert_not_deleted(service, todo_obj)
@@ -5859,12 +6449,11 @@ def test_move_fallback_write_is_guarded_against_overwriting(service, principal, 
     event_obj.icalendar_instance = _recurring_event_vcal(with_override=False)
     source.event_by_uid.return_value = event_obj
 
-    copied = MagicMock()
-    copied.icalendar_instance = _recurring_event_vcal(with_override=False)
+    copied = _readback(_recurring_event_vcal(with_override=False))
     target.event_by_uid.side_effect = [caldav_error.NotFoundError(), copied]
     mock_dav_client.return_value.request.return_value = SimpleNamespace(status=405)
 
-    service.move_event("SourceCalendar", "series-1", "TargetCalendar")
+    service.move_events("SourceCalendar", ["series-1"], "TargetCalendar")
 
     _, kwargs = target.save_event.call_args
     assert kwargs["no_overwrite"] is True
@@ -5886,7 +6475,7 @@ def test_move_fallback_write_clash_keeps_original(service, principal, mock_dav_c
     mock_dav_client.return_value.request.return_value = SimpleNamespace(status=405)
 
     with pytest.raises(TaskMcpError) as exc_info:
-        service.move_event("SourceCalendar", "series-1", "TargetCalendar")
+        service.move_events("SourceCalendar", ["series-1"], "TargetCalendar")
 
     msg = str(exc_info.value)
     assert "already exists" in msg
@@ -5925,14 +6514,13 @@ def test_move_fallback_accepts_server_normalized_recurrence_id(service, principa
         if sub.name == "VEVENT" and sub.get("recurrence-id") is not None:
             del sub["recurrence-id"]
             sub.add("recurrence-id", datetime(2026, 8, 10, 10, 0, tzinfo=timezone.utc))
-    copied = MagicMock()
-    copied.icalendar_instance = normalized
+    copied = _readback(normalized)
     target.event_by_uid.side_effect = [caldav_error.NotFoundError(), copied]
     mock_dav_client.return_value.request.return_value = SimpleNamespace(status=405)
 
-    result = service.move_event("SourceCalendar", "series-1", "TargetCalendar")
+    result = service.move_events("SourceCalendar", ["series-1"], "TargetCalendar")
 
-    assert result["method"] == "copied"
+    assert [e["uid"] for e in result["events"]] == ["series-1"]
     service._client.delete.assert_called_once_with(str(event_obj.url))
 
 
@@ -5953,7 +6541,7 @@ def test_move_fallback_keeps_original_when_copy_holds_no_component(
     mock_dav_client.return_value.request.return_value = SimpleNamespace(status=405)
 
     with pytest.raises(TaskMcpError, match="2 of 2 instances are missing"):
-        service.move_event("SourceCalendar", "series-1", "TargetCalendar")
+        service.move_events("SourceCalendar", ["series-1"], "TargetCalendar")
 
     assert_not_deleted(service, event_obj)
 
@@ -5973,7 +6561,7 @@ def test_move_fallback_keeps_original_when_copy_is_unreadable(service, principal
     mock_dav_client.return_value.request.return_value = SimpleNamespace(status=405)
 
     with pytest.raises(TaskMcpError, match="1 of 1 instances are missing"):
-        service.move_event("SourceCalendar", "series-1", "TargetCalendar")
+        service.move_events("SourceCalendar", ["series-1"], "TargetCalendar")
 
     assert_not_deleted(service, event_obj)
 
@@ -6000,7 +6588,7 @@ def test_move_fallback_detects_a_dropped_duplicate_instance(service, principal, 
     mock_dav_client.return_value.request.return_value = SimpleNamespace(status=405)
 
     with pytest.raises(TaskMcpError, match="1 of 3 instances are missing"):
-        service.move_event("SourceCalendar", "series-1", "TargetCalendar")
+        service.move_events("SourceCalendar", ["series-1"], "TargetCalendar")
 
     assert_not_deleted(service, event_obj)
 
@@ -6025,7 +6613,7 @@ def test_move_fallback_keeps_original_when_source_cannot_be_reread(
     mock_dav_client.return_value.request.return_value = SimpleNamespace(status=405)
 
     with pytest.raises(TaskMcpError, match="could not re-read"):
-        service.move_event("SourceCalendar", "series-1", "TargetCalendar")
+        service.move_events("SourceCalendar", ["series-1"], "TargetCalendar")
 
     assert_not_deleted(service, event_obj)
 
@@ -6045,14 +6633,14 @@ def test_move_fallback_reports_unreadable_source_before_writing(
     mock_dav_client.return_value.request.return_value = SimpleNamespace(status=405)
 
     with pytest.raises(TaskMcpError, match="Nothing was written or deleted"):
-        service.move_event("SourceCalendar", "series-1", "TargetCalendar")
+        service.move_events("SourceCalendar", ["series-1"], "TargetCalendar")
 
     target.save_event.assert_not_called()
     assert_not_deleted(service, event_obj)
 
 
 # ======================================================================
-# move_task / move_event with an optional hierarchy change
+# moving and the task hierarchy
 # ======================================================================
 
 
@@ -6066,172 +6654,131 @@ def _move_task_calendars(principal, mock_dav_client, *, status: int = 201):
     )
     principal.calendars.return_value = [source, target]
 
-    todo_obj = MagicMock()
-    todo_obj.url = "https://cloud.example.com/dav/source/task1.ics"
-    source.get_todo_by_uid.return_value = todo_obj
+    source.get_todo_by_uid.return_value = _source_task("task1")
 
     mock_dav_client.return_value.request.return_value = SimpleNamespace(status=status)
     return source, target
 
 
-def _moved_todo(target, *, parent: str | None = None) -> tuple[MagicMock, Todo]:
-    """The task as the target list hands it back for the post-move hierarchy write."""
-    todo = Todo()
-    todo.add("uid", "task1")
-    todo.add("summary", "Test task")
-    if parent is not None:
-        todo.add("related-to", parent, parameters={"RELTYPE": "PARENT"})
-    moved = MagicMock()
-    moved.icalendar_component = todo
-    target.get_todo_by_uid.return_value = moved
-    return moved, todo
-
-
 def test_move_task_sets_new_parent_in_target_list(service, principal, mock_dav_client):
-    _, target = _move_task_calendars(principal, mock_dav_client)
-    moved, todo = _moved_todo(target, parent="old-parent")
+    old = _source_task("task1", parent="old-parent")
+    _move_server(principal, mock_dav_client, old, in_target=(_source_task("new-parent"),))
 
-    result = service.move_task("SourceList", "task1", "TargetList", "new-parent")
+    result = service.move_tasks("SourceList", ["task1"], "TargetList", parent_task="new-parent")
 
-    assert result == {
-        "uid": "task1",
-        "from": "SourceList",
-        "to": "TargetList",
-        "method": "MOVE",
-        "hierarchy": "set",
-        # Neither list reports any task here, so the orphan scan finds nothing
-        # to warn about; it has its own tests below.
-        "orphaned_subtask_links": [],
-    }
-    # Written on the copy in the *target* list, not the one in the source.
-    target.get_todo_by_uid.assert_called_once_with("task1")
-    moved.save.assert_called_once()
-    assert str(todo.get("related-to")) == "new-parent"
+    assert result["tasks"][0]["parent_uid"] == "new-parent"
+    assert _parent_of(old) == "new-parent"
+    old.save.assert_called_once()
 
 
-def test_move_task_clears_parent_left_behind_in_source_list(service, principal, mock_dav_client):
-    _, target = _move_task_calendars(principal, mock_dav_client)
-    moved, todo = _moved_todo(target, parent="parent-in-source_list")
-
-    result = service.move_task("SourceList", "task1", "TargetList", clear=("parent_task",))
-
-    assert result["hierarchy"] == "cleared"
-    moved.save.assert_called_once()
-    assert todo.get("related-to") is None
-
-
-def test_move_task_without_hierarchy_args_does_not_touch_the_target_copy(
+def test_move_with_parent_task_keeps_subtasks_below_their_own_parent(
     service, principal, mock_dav_client
 ):
-    """The plain three-argument move stays a pure move: one MOVE, no follow-up write."""
-    _, target = _move_task_calendars(principal, mock_dav_client)
+    top = _source_task("task1")
+    child = _source_task("child1", parent="task1")
+    _move_server(principal, mock_dav_client, top, child, in_target=(_source_task("home"),))
 
-    result = service.move_task("SourceList", "task1", "TargetList")
-
-    assert result == {
-        "uid": "task1",
-        "from": "SourceList",
-        "to": "TargetList",
-        "method": "MOVE",
-        "orphaned_subtask_links": [],
-    }
-    assert "hierarchy" not in result
-    # The read-only orphan scan is not a write: the target copy is untouched.
-    target.get_todo_by_uid.assert_not_called()
-
-
-def test_move_task_reparenting_in_the_same_call_suppresses_the_warning(
-    service, principal, mock_dav_client
-):
-    """The two halves of the hierarchy story have to agree: re-parenting fixes
-    the link the move would have orphaned, and the scan runs after it, so the
-    caller is not warned about what it just repaired."""
-    source, target = _move_task_calendars(principal, mock_dav_client)
-    _moved_todo(target, parent="old-parent")
-    source.todos.return_value = [_hierarchy_todo("old-parent", "Old project")]
-    # The state the target list is in once the re-parent has been written.
-    target.todos.return_value = [
-        _hierarchy_todo("new-parent", "New project"),
-        _hierarchy_todo("task1", "Test task", parent="new-parent"),
-    ]
-
-    result = service.move_task("SourceList", "task1", "TargetList", "new-parent")
-
-    assert result["hierarchy"] == "set"
-    assert result["orphaned_subtask_links"] == []
-
-
-def test_move_task_warns_about_a_parent_that_is_in_neither_list(
-    service, principal, mock_dav_client
-):
-    """The mirror image: re-pointing at a parent the target list does not hold
-    creates the dangling link rather than repairing one, and is reported."""
-    source, target = _move_task_calendars(principal, mock_dav_client)
-    _moved_todo(target, parent="old-parent")
-    source.todos.return_value = []
-    target.todos.return_value = [_hierarchy_todo("task1", "Test task", parent="third-list-uid")]
-
-    result = service.move_task("SourceList", "task1", "TargetList", "third-list-uid")
-
-    assert result["orphaned_subtask_links"] == [
-        {
-            "uid": "task1",
-            "title": "Test task",
-            "list": "TargetList",
-            "fehlende_parent_uid": "third-list-uid",
-        }
-    ]
-
-
-def test_move_task_applies_hierarchy_even_when_source_equals_target(service, principal):
-    """A same-list "move" is a no-op move, but the re-parent still has to happen."""
-    source = _make_calendar(
-        "SourceList", url="https://cloud.example.com/dav/source/", components=["VTODO"]
+    service.move_tasks(
+        "SourceList", ["task1"], "TargetList", parent_task="home", with_subtasks=True
     )
-    principal.calendars.return_value = [source]
-    moved, todo = _moved_todo(source)
 
-    result = service.move_task("SourceList", "task1", "SourceList", "new-parent")
+    assert (_parent_of(top), _parent_of(child)) == ("home", "task1")
+    child.save.assert_not_called()
 
-    assert result["hierarchy"] == "set"
-    moved.save.assert_called_once()
-    assert str(todo.get("related-to")) == "new-parent"
+
+def test_move_refuses_a_parent_task_that_is_not_in_the_target(service, principal, mock_dav_client):
+    # "stays" exists, but in the list the task comes from.
+    _move_server(principal, mock_dav_client, _source_task("task1"), _source_task("stays"))
+
+    with pytest.raises(TaskNotFoundError, match="'stays' was not found in 'TargetList'"):
+        service.move_tasks("SourceList", ["task1"], "TargetList", parent_task="stays")
+
+    assert _move_requests(mock_dav_client) == []
+
+
+@pytest.mark.parametrize("parent", ["task1", "child1"])
+def test_move_refuses_a_parent_task_that_is_being_moved(
+    service, principal, mock_dav_client, parent
+):
+    """Also a subtask that only comes along through `with_subtasks`."""
+    _move_server(
+        principal,
+        mock_dav_client,
+        _source_task("task1"),
+        _source_task("child1", parent="task1"),
+    )
+
+    with pytest.raises(InvalidTaskDataError, match="not one of the tasks being moved"):
+        service.move_tasks(
+            "SourceList", ["task1"], "TargetList", parent_task=parent, with_subtasks=True
+        )
+
+    assert _move_requests(mock_dav_client) == []
+
+
+def test_move_task_without_a_parent_is_not_written_to(service, principal, mock_dav_client):
+    """The plain move stays a pure move: one MOVE, no follow-up write."""
+    task = _source_task("task1")
+    _move_server(principal, mock_dav_client, task)
+
+    service.move_tasks("SourceList", ["task1"], "TargetList")
+
+    assert len(_move_requests(mock_dav_client)) == 1
+    task.save.assert_not_called()
+
+
+def test_move_task_applies_hierarchy_even_when_source_equals_target(
+    service, principal, mock_dav_client
+):
+    """A same-list "move" is a no-op move, but the re-parent still has to happen."""
+    task = _source_task("task1")
+    source, _ = _move_server(principal, mock_dav_client, task, _source_task("new-parent"))
+
+    result = service.move_tasks("SourceList", ["task1"], "SourceList", parent_task="new-parent")
+
+    assert result["tasks"][0]["parent_uid"] == "new-parent"
+    task.save.assert_called_once()
+    assert _move_requests(mock_dav_client) == []
 
 
 def test_move_task_reports_a_failed_reparent_without_disowning_the_move(
     service, principal, mock_dav_client
 ):
     """The move already happened server-side; the error must say so, not imply a rollback."""
-    _, target = _move_task_calendars(principal, mock_dav_client)
-    target.get_todo_by_uid.side_effect = caldav_error.NotFoundError()
+    task = _source_task("task1", parent="left-behind")
+    task.save.side_effect = RuntimeError("boom")
+    _move_server(principal, mock_dav_client, task)
 
-    with pytest.raises(TaskMcpError) as exc_info:
-        service.move_task("SourceList", "task1", "TargetList", "new-parent")
+    with pytest.raises(ObjectMoveError) as exc_info:
+        service.move_tasks("SourceList", ["task1"], "TargetList")
 
     msg = str(exc_info.value)
     assert "was moved to 'TargetList'" in msg
-    assert "The move itself stands" in msg
-    assert "update_task" in msg
+    assert "parent could not be changed" in msg
+    assert "Call move_tasks again" in msg
+    assert "boom" not in msg
 
 
-def test_move_task_rejects_unknown_and_contradictory_clear_entries(service, principal):
-    source = _make_calendar(
-        "SourceList", url="https://cloud.example.com/dav/source/", components=["VTODO"]
-    )
-    target = _make_calendar(
-        "TargetList", url="https://cloud.example.com/dav/target/", components=["VTODO"]
-    )
-    principal.calendars.return_value = [source, target]
+def test_move_task_retries_a_reparent_that_got_no_answer(service, principal, mock_dav_client):
+    """The retry finds the task in the target and only has to write the parent."""
+    task = _source_task("task1", parent="left-behind")
 
-    # A move is not a general-purpose update: only the hierarchy field is clearable.
-    with pytest.raises(InvalidTaskDataError, match="notes"):
-        service.move_task("SourceList", "task1", "TargetList", clear=("notes",))
+    def save() -> None:
+        if task.save.call_count == 1:
+            # The server never took the write, so the task still has its parent.
+            task.icalendar_component.add(
+                "related-to", "left-behind", parameters={"RELTYPE": "PARENT"}
+            )
+            raise _put_error(502)
 
-    with pytest.raises(InvalidTaskDataError, match="set and clear"):
-        service.move_task("SourceList", "task1", "TargetList", "parent", clear=("parent_task",))
+    task.save.side_effect = save
+    _move_server(principal, mock_dav_client, task)
 
-    # Rejected before anything is moved.
-    source.get_todo_by_uid.assert_not_called()
+    result = service.move_tasks("SourceList", ["task1"], "TargetList")
+
+    assert "failed" not in result
+    assert len(_move_requests(mock_dav_client)) == 1
+    assert task.save.call_count == 2
 
 
 def test_move_task_rejects_an_occurrence_uid_before_moving(service, principal):
@@ -6244,7 +6791,7 @@ def test_move_task_rejects_an_occurrence_uid_before_moving(service, principal):
     principal.calendars.return_value = [source, target]
 
     with pytest.raises(InvalidTaskDataError, match="occurrence"):
-        service.move_task("SourceList", "series-1#2026-08-24", "TargetList", "parent")
+        service.move_tasks("SourceList", ["series-1#2026-08-24"], "TargetList")
 
     source.get_todo_by_uid.assert_not_called()
 
@@ -6259,102 +6806,20 @@ def _move_event_calendars(principal, mock_dav_client, *, status: int = 204):
     )
     principal.calendars.return_value = [source, target]
 
-    event_obj = MagicMock()
-    event_obj.url = "https://cloud.example.com/dav/source_cal/event1.ics"
-    source.event_by_uid.return_value = event_obj
+    source.event_by_uid.return_value = _source_event("event1")
 
     mock_dav_client.return_value.request.return_value = SimpleNamespace(status=status)
     return source, target
 
 
-def _moved_event(target, *, linked_task: str | None = None) -> tuple[MagicMock, Event]:
-    event = Event()
-    event.add("uid", "event1")
-    event.add("summary", "Time_block")
-    event.add("dtstart", datetime(2026, 8, 24, 10, 0, tzinfo=timezone.utc))
-    if linked_task is not None:
-        event.add("related-to", linked_task, parameters={"RELTYPE": "PARENT"})
-    moved = MagicMock()
-    moved.icalendar_component = event
-    target.event_by_uid.return_value = moved
-    return moved, event
+def test_move_event_does_not_touch_the_target_copy(service, principal, mock_dav_client):
+    """A linked task travels with the event; a move needs no follow-up write."""
+    source, target = _move_event_calendars(principal, mock_dav_client)
 
+    service.move_events("SourceCalendar", ["event1"], "TargetCalendar")
 
-def test_move_event_sets_linked_task_in_target_calendar(service, principal, mock_dav_client):
-    _, target = _move_event_calendars(principal, mock_dav_client)
-    moved, event = _moved_event(target, linked_task="old-task")
-
-    result = service.move_event("SourceCalendar", "event1", "TargetCalendar", "new-task")
-
-    assert result == {
-        "uid": "event1",
-        "from": "SourceCalendar",
-        "to": "TargetCalendar",
-        "method": "MOVE",
-        "hierarchy": "set",
-    }
-    target.event_by_uid.assert_called_once_with("event1")
-    moved.save.assert_called_once()
-    assert str(event.get("related-to")) == "new-task"
-
-
-def test_move_event_clears_task_links(service, principal, mock_dav_client):
-    _, target = _move_event_calendars(principal, mock_dav_client)
-    moved, event = _moved_event(target, linked_task="task-1")
-
-    result = service.move_event(
-        "SourceCalendar", "event1", "TargetCalendar", clear=("linked_task",)
-    )
-
-    assert result["hierarchy"] == "cleared"
-    moved.save.assert_called_once()
-    assert event.get("related-to") is None
-
-
-def test_move_event_without_hierarchy_args_does_not_touch_the_target_copy(
-    service, principal, mock_dav_client
-):
-    _, target = _move_event_calendars(principal, mock_dav_client)
-
-    result = service.move_event("SourceCalendar", "event1", "TargetCalendar")
-
-    assert "hierarchy" not in result
     target.event_by_uid.assert_not_called()
-
-
-def test_move_event_reports_a_failed_relink_without_disowning_the_move(
-    service, principal, mock_dav_client
-):
-    _, target = _move_event_calendars(principal, mock_dav_client)
-    target.event_by_uid.side_effect = caldav_error.NotFoundError()
-
-    with pytest.raises(TaskMcpError) as exc_info:
-        service.move_event("SourceCalendar", "event1", "TargetCalendar", "new-task")
-
-    msg = str(exc_info.value)
-    assert "was moved to 'TargetCalendar'" in msg
-    assert "The move itself stands" in msg
-    assert "update_event" in msg
-
-
-def test_move_event_rejects_unknown_and_contradictory_clear_entries(service, principal):
-    source = _make_calendar(
-        "SourceCalendar", url="https://cloud.example.com/dav/source_cal/", components=["VEVENT"]
-    )
-    target = _make_calendar(
-        "TargetCalendar", url="https://cloud.example.com/dav/target_cal/", components=["VEVENT"]
-    )
-    principal.calendars.return_value = [source, target]
-
-    with pytest.raises(InvalidEventDataError, match="location"):
-        service.move_event("SourceCalendar", "event1", "TargetCalendar", clear=("location",))
-
-    with pytest.raises(InvalidEventDataError, match="set and clear"):
-        service.move_event(
-            "SourceCalendar", "event1", "TargetCalendar", "task", clear=("linked_task",)
-        )
-
-    source.event_by_uid.assert_not_called()
+    source.event_by_uid.return_value.save.assert_not_called()
 
 
 def test_move_task_applies_hierarchy_after_the_copy_fallback_too(
@@ -6369,35 +6834,33 @@ def test_move_task_applies_hierarchy_after_the_copy_fallback_too(
     )
     principal.calendars.return_value = [source, target]
 
-    todo_obj = MagicMock()
-    todo_obj.url = "https://cloud.example.com/dav/source/task1.ics"
-    vcal = Calendar()
-    vcal.add("prodid", "-//test//EN")
-    vcal.add("version", "2.0")
-    todo = Todo()
-    todo.add("uid", "task1")
-    todo.add("summary", "Test task")
-    vcal.add_component(todo)
-    todo_obj.icalendar_instance = vcal
+    todo_obj = _source_task("task1", parent="left-behind")
     source.get_todo_by_uid.return_value = todo_obj
 
-    # The read-back has to carry the same instances the source did, or
-    # `_move_object`'s pre-delete comparison passes vacuously.
-    copied = MagicMock()
-    copied.icalendar_instance = Calendar.from_ical(vcal.to_ical())
-    copied_todo = next(c for c in copied.icalendar_instance.walk("VTODO"))
-    copied.icalendar_component = copied_todo
+    copied = _readback(todo_obj.icalendar_instance)
+    parent = _source_task("new-parent")
     # NotFound (pre-write clash check), the copy read back, then the re-parent read.
-    target.get_todo_by_uid.side_effect = [caldav_error.NotFoundError(), copied, copied]
+    answers = [caldav_error.NotFoundError(), copied, copied]
+
+    def lookup(uid):
+        if uid == "new-parent":
+            return parent
+        if uid == "left-behind":
+            raise caldav_error.NotFoundError()
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    target.get_todo_by_uid.side_effect = lookup
     mock_dav_client.return_value.request.return_value = SimpleNamespace(status=403)
 
-    result = service.move_task("SourceList", "task1", "TargetList", "new-parent")
+    result = service.move_tasks("SourceList", ["task1"], "TargetList", parent_task="new-parent")
 
-    assert result["method"] == "copied"
-    assert result["hierarchy"] == "set"
+    assert result["tasks"][0]["parent_uid"] == "new-parent"
     service._client.delete.assert_called_once_with(str(todo_obj.url))
     copied.save.assert_called_once()
-    assert str(copied_todo.get("related-to")) == "new-parent"
+    assert _parent_of(copied) == "new-parent"
 
 
 # ------------------------------------------------------------------
@@ -6669,8 +7132,8 @@ def test_update_events_recovers_from_a_stale_collection_cache(service, principal
         "Events", ["u1", "u2"], event_mapping.EventFields(location="Office")
     )
 
-    assert res["succeeded"] == 2
-    assert res["failed"] == 0
+    assert len(res["events"]) == 2
+    assert "failed" not in res
     assert fresh_cal.event_by_uid.call_count == 2
 
 
@@ -6689,7 +7152,8 @@ def test_delete_events_refreshes_the_collection_at_most_once(service, principal)
 
     res = service.delete_events("Events", ["gone", "gone-too", "here"])
 
-    assert [entry["status"] for entry in res["results"]] == ["error", "error", "ok"]
+    assert [entry["uid"] for entry in res["failed"]] == ["gone", "gone-too"]
+    assert [entry["uid"] for entry in res["events"]] == ["event-1"]
     # One refresh for the first miss, none afterwards: two listings in total.
     assert principal.calendars.call_count == 2
 
@@ -6708,7 +7172,7 @@ def test_update_events_accepts_an_all_day_end_without_a_start(service, principal
 
     res = service.update_events("Events", ["all_day"], event_mapping.EventFields(end="2026-08-05"))
 
-    assert res["succeeded"] == 1
+    assert [e["uid"] for e in res["events"]] == ["all_day"]
     # Inclusive last day 2026-08-05 is stored as the exclusive 2026-08-06.
     assert all_day.decoded("dtend") == date(2026, 8, 6)
 
@@ -6735,11 +7199,10 @@ def test_update_events_reports_a_patch_that_does_not_fit_one_event(service, prin
         event_mapping.EventFields(end="2026-08-10T12:00:00+02:00"),
     )
 
-    assert res["succeeded"] == 1
-    assert res["failed"] == 1
-    assert res["results"][0]["uid"] == "all_day"
-    assert "all-day" in res["results"][0]["error"]
-    assert res["results"][1] == {"uid": "timed", "status": "ok"}
+    assert [e["uid"] for e in res["events"]] == ["timed"]
+    [failure] = res["failed"]
+    assert failure["uid"] == "all_day"
+    assert "all-day" in failure["error"]
     objs["timed"].save.assert_called_once()
     objs["all_day"].save.assert_not_called()
 
@@ -6749,9 +7212,9 @@ def test_update_events_conflict_message_speaks_of_events(service, principal):
     event_cal.event_by_uid.side_effect = TaskConflictError("stale copy")
     principal.calendars.return_value = [event_cal]
 
-    res = service.update_events("Events", ["u1"], event_mapping.EventFields(location="Office"))
-
-    assert "Event 'u1' was modified by another client" in res["results"][0]["error"]
+    # A single entry that fails raises its own error.
+    with pytest.raises(TaskConflictError, match="Event 'u1' was modified by another client"):
+        service.update_events("Events", ["u1"], event_mapping.EventFields(location="Office"))
 
 
 # ======================================================================
@@ -6867,15 +7330,11 @@ def test_update_tasks_all_succeed(service, principal):
 
     res = service.update_tasks("Personal", ["t1", "t2"], mapping.TaskFields(location="Büro"))
 
-    assert res == {
-        "list_name": "Personal",
-        "succeeded": 2,
-        "failed": 0,
-        "results": [
-            {"uid": "t1", "status": "ok"},
-            {"uid": "t2", "status": "ok"},
-        ],
-    }
+    assert set(res) == {"tasks"}
+    assert [(t["uid"], t["list"], t["location"]) for t in res["tasks"]] == [
+        ("t1", "Personal", "Büro"),
+        ("t2", "Personal", "Büro"),
+    ]
     for obj in objs.values():
         assert obj.save.called
         assert str(obj.icalendar_component["location"]) == "Büro"
@@ -6905,7 +7364,7 @@ def test_update_tasks_patches_the_series_master_not_an_override(service, princip
 
     res = service.update_tasks("Personal", ["t1"], mapping.TaskFields(location="Büro"))
 
-    assert res["succeeded"] == 1
+    assert [t["uid"] for t in res["tasks"]] == ["t1"]
     assert str(master["location"]) == "Büro"
     assert "location" not in override
 
@@ -6924,12 +7383,8 @@ def test_update_tasks_partial_failure_unknown_uid(service, principal):
 
     res = service.update_tasks("Personal", ["t1", "t2", "t3"], mapping.TaskFields(location="Büro"))
 
-    assert (res["succeeded"], res["failed"]) == (2, 1)
-    assert res["results"][1] == {
-        "uid": "t2",
-        "status": "error",
-        "error": "Task 't2' was not found.",
-    }
+    assert [t["uid"] for t in res["tasks"]] == ["t1", "t3"]
+    assert res["failed"] == [{"uid": "t2", "error": "Task 't2' was not found."}]
     assert objs["t3"].save.called
 
 
@@ -6939,7 +7394,7 @@ def test_update_tasks_deduplicates_uids(service, principal):
 
     res = service.update_tasks("Personal", ["t1", "t1", "t1"], mapping.TaskFields(location="Büro"))
 
-    assert res["results"] == [{"uid": "t1", "status": "ok"}]
+    assert [t["uid"] for t in res["tasks"]] == ["t1"]
     objs["t1"].save.assert_called_once()
 
 
@@ -6950,14 +7405,14 @@ def test_update_tasks_empty_uids_rejected(service):
 
 def test_update_tasks_over_the_uid_limit_rejected(service):
     uids = [f"t{i}" for i in range(201)]
-    with pytest.raises(InvalidTaskDataError, match="at most 200 task UIDs"):
+    with pytest.raises(InvalidTaskDataError, match="at most 200 tasks, got 201"):
         service.update_tasks("Personal", uids, mapping.TaskFields(location="Büro"))
 
 
 def test_update_tasks_empty_patch_rejected(service, principal):
     principal.calendars.return_value = [_make_calendar("Personal", components=["VTODO"])]
 
-    with pytest.raises(InvalidTaskDataError, match="No fields to update"):
+    with pytest.raises(InvalidTaskDataError, match="Nothing to change"):
         service.update_tasks("Personal", ["t1"], mapping.TaskFields())
 
 
@@ -6992,20 +7447,19 @@ def test_update_tasks_accepts_a_recurrence_only_patch(service, principal):
         "Personal", ["t1"], mapping.TaskFields(recurrence="FREQ=WEEKLY;BYDAY=MO")
     )
 
-    assert res["succeeded"] == 1
+    assert [t["uid"] for t in res["tasks"]] == ["t1"]
 
 
 def test_update_tasks_reports_a_conflict_per_uid(service, principal):
-    task_list = _make_calendar("Personal", components=["VTODO"])
-    obj = _task_obj("t1")
-    obj.save.side_effect = caldav_error.ETagMismatchError()
-    task_list.get_todo_by_uid.return_value = obj
-    principal.calendars.return_value = [task_list]
+    objs = {"t1": _task_obj("t1"), "t2": _task_obj("t2")}
+    objs["t1"].save.side_effect = caldav_error.ETagMismatchError()
+    principal.calendars.return_value = [_task_list_with(objs)]
 
-    res = service.update_tasks("Personal", ["t1"], mapping.TaskFields(location="Büro"))
+    res = service.update_tasks("Personal", ["t1", "t2"], mapping.TaskFields(location="Büro"))
 
-    assert res["failed"] == 1
-    assert "Task 't1' was modified by another client" in res["results"][0]["error"]
+    assert [t["uid"] for t in res["tasks"]] == ["t2"]
+    [failure] = res["failed"]
+    assert "Task 't1' was modified by another client" in failure["error"]
 
 
 def test_update_tasks_occurrence_uid_fails_only_its_own_entry(service, principal):
@@ -7016,8 +7470,9 @@ def test_update_tasks_occurrence_uid_fails_only_its_own_entry(service, principal
         "Personal", ["t1", "series#2026-07-27"], mapping.TaskFields(location="Büro")
     )
 
-    assert (res["succeeded"], res["failed"]) == (1, 1)
-    assert "single occurrences cannot be edited" in res["results"][1]["error"]
+    assert [t["uid"] for t in res["tasks"]] == ["t1"]
+    assert [f["uid"] for f in res["failed"]] == ["series#2026-07-27"]
+    assert "single occurrences cannot be edited" in res["failed"][0]["error"]
     assert objs["t1"].save.called
 
 
@@ -7046,7 +7501,7 @@ def test_update_tasks_retries_a_gateway_failure(service, principal, retry_sleep)
 
     res = service.update_tasks("Personal", ["t1"], mapping.TaskFields(location="Büro"))
 
-    assert res["results"] == [{"uid": "t1", "status": "ok"}]
+    assert [t["uid"] for t in res["tasks"]] == ["t1"]
     assert obj.save.call_count == 2
     retry_sleep.assert_called_once()
 
@@ -7091,12 +7546,11 @@ def test_delete_tasks_all_succeed(service, principal):
 
     res = service.delete_tasks("Personal", ["t1", "t2"])
 
-    assert res == {
-        "list_name": "Personal",
-        "succeeded": 2,
-        "failed": 0,
-        "results": [{"uid": "t1", "status": "ok"}, {"uid": "t2", "status": "ok"}],
-    }
+    assert set(res) == {"tasks"}
+    assert [(t["uid"], t["title"], t["list"]) for t in res["tasks"]] == [
+        ("t1", "Task", "Personal"),
+        ("t2", "Task", "Personal"),
+    ]
     for obj in objs.values():
         service._client.delete.assert_any_call(str(obj.url))
 
@@ -7115,8 +7569,8 @@ def test_delete_tasks_partial_failure(service, principal):
 
     res = service.delete_tasks("Personal", ["t1", "t2"])
 
-    assert (res["succeeded"], res["failed"]) == (1, 1)
-    assert res["results"][0]["error"] == "Task 't1' was not found."
+    assert [t["uid"] for t in res["tasks"]] == ["t2"]
+    assert res["failed"] == [{"uid": "t1", "error": "Task 't1' was not found."}]
     service._client.delete.assert_called_once_with(str(objs["t2"].url))
 
 
@@ -7126,7 +7580,7 @@ def test_delete_tasks_deduplicates_uids(service, principal):
 
     res = service.delete_tasks("Personal", ["t1", "t1"])
 
-    assert res["results"] == [{"uid": "t1", "status": "ok"}]
+    assert [t["uid"] for t in res["tasks"]] == ["t1"]
     service._client.delete.assert_called_once_with(str(objs["t1"].url))
 
 
@@ -7136,7 +7590,7 @@ def test_delete_tasks_empty_uids_rejected(service):
 
 
 def test_delete_tasks_over_the_uid_limit_rejected(service):
-    with pytest.raises(InvalidTaskDataError, match="at most 200 task UIDs"):
+    with pytest.raises(InvalidTaskDataError, match="at most 200 tasks, got 201"):
         service.delete_tasks("Personal", [f"t{i}" for i in range(201)])
 
 
@@ -7149,7 +7603,139 @@ def test_delete_tasks_stops_when_the_server_refuses_a_delete(service, principal)
     with pytest.raises(TaskMcpError):
         service.delete_tasks("Personal", ["t1", "t2"])
 
-    assert_not_deleted(service, objs["t2"])
+    # Deletes go last-named first; after the refusal no other one is tried.
+    service._client.delete.assert_called_once_with(str(objs["t2"].url))
+
+
+def _tree(*tasks: MagicMock, missing: tuple[str, ...] = ()) -> MagicMock:
+    """A task list whose listing shows these tasks; `missing` ones cannot be read by UID."""
+    objs = {str(obj.icalendar_component["uid"]): obj for obj in tasks}
+    task_list = _task_list_with({uid: obj for uid, obj in objs.items() if uid not in missing})
+
+    def get(uid: str) -> MagicMock:
+        if uid not in objs or uid in missing:
+            raise caldav_error.NotFoundError()
+        return objs[uid]
+
+    task_list.get_todo_by_uid.side_effect = get
+    task_list.todos.return_value = list(objs.values())
+    return task_list
+
+
+def _deleted_uids(service: CalDavService) -> list[str]:
+    return [c.args[0].rsplit("/", 1)[-1][:-4] for c in service._client.delete.call_args_list]
+
+
+def test_delete_refuses_subtasks_that_are_not_named(service, principal):
+    principal.calendars.return_value = [
+        _tree(
+            _source_task("t1"),
+            _source_task("child", parent="t1", title="First step"),
+            _source_task("grandchild", parent="child", title="Detail"),
+        )
+    ]
+
+    with pytest.raises(InvalidTaskDataError, match="Nothing was deleted") as exc_info:
+        service.delete_tasks("Personal", ["t1"])
+
+    assert "'First step' (child)" in str(exc_info.value)
+    assert "'Detail' (grandchild)" in str(exc_info.value)
+    assert "with_subtasks" in str(exc_info.value)
+    service._client.delete.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("named", "with_subtasks"), [(["t1"], True), (["child", "t1", "grandchild"], False)]
+)
+def test_delete_takes_subtasks_before_their_parents(service, principal, named, with_subtasks):
+    principal.calendars.return_value = [
+        _tree(
+            _source_task("t1"),
+            _source_task("child", parent="t1"),
+            _source_task("grandchild", parent="child"),
+        )
+    ]
+
+    res = service.delete_tasks("Personal", named, with_subtasks=with_subtasks)
+
+    assert _deleted_uids(service) == ["grandchild", "child", "t1"]
+    # The answer reads the other way round: parents first.
+    assert [t["uid"] for t in res["tasks"]] == ["t1", "child", "grandchild"]
+
+
+def test_delete_keeps_a_parent_whose_subtask_could_not_be_deleted(service, principal):
+    principal.calendars.return_value = [
+        _tree(
+            _source_task("t1"),
+            _source_task("child", parent="t1"),
+            _source_task("stuck", parent="child"),
+            _source_task("other", parent="t1"),
+            missing=("stuck",),
+        )
+    ]
+
+    res = service.delete_tasks("Personal", ["t1"], with_subtasks=True)
+
+    assert [t["uid"] for t in res["tasks"]] == ["other"]
+    errors = {f["uid"]: f["error"] for f in res["failed"]}
+    assert errors["stuck"] == "Task 'stuck' was not found."
+    # Kept all the way up.
+    assert "kept because its subtask 'stuck'" in errors["child"]
+    assert "kept because its subtask 'child'" in errors["t1"]
+    assert _deleted_uids(service) == ["other"]
+
+
+@pytest.mark.parametrize(("named", "with_subtasks"), [(["a", "b"], False), (["a"], True)])
+def test_delete_copes_with_a_hierarchy_with_a_loop(service, principal, named, with_subtasks):
+    principal.calendars.return_value = [
+        _tree(_source_task("a", parent="b"), _source_task("b", parent="a"))
+    ]
+
+    res = service.delete_tasks("Personal", named, with_subtasks=with_subtasks)
+
+    assert sorted(t["uid"] for t in res["tasks"]) == ["a", "b"]
+    assert "failed" not in res
+
+
+def test_delete_of_one_task_in_a_loop_still_refuses_the_other(service, principal):
+    principal.calendars.return_value = [
+        _tree(_source_task("a", parent="b"), _source_task("b", parent="a"))
+    ]
+
+    with pytest.raises(InvalidTaskDataError, match=r"\(b\)"):
+        service.delete_tasks("Personal", ["a"])
+
+
+def test_a_batch_in_which_every_entry_failed_is_an_error(service, principal):
+    principal.calendars.return_value = [_tree()]
+
+    with pytest.raises(TaskMcpError) as exc_info:
+        service.update_tasks("Personal", ["x1", "x2"], mapping.TaskFields(location="Büro"))
+
+    assert str(exc_info.value) == (
+        "All 2 failed. Task 'x1' was not found. Task 'x2' was not found."
+    )
+
+
+def test_a_batch_that_failed_entirely_repeats_only_the_first_errors(service, principal):
+    principal.calendars.return_value = [_tree()]
+
+    with pytest.raises(TaskMcpError) as exc_info:
+        service.update_tasks(
+            "Personal", [f"x{i}" for i in range(8)], mapping.TaskFields(location="Büro")
+        )
+
+    message = str(exc_info.value)
+    assert message.startswith("All 8 failed. ")
+    assert "'x4'" in message and "'x5'" not in message
+    assert message.endswith("And 3 more.")
+
+
+def test_a_single_entry_that_failed_raises_its_own_error(service, principal):
+    principal.calendars.return_value = [_tree()]
+
+    with pytest.raises(TaskNotFoundError, match="^Task 'x1' was not found.$"):
+        service.delete_tasks("Personal", ["x1"])
 
 
 def _move_responder(*move_statuses: int):
@@ -7194,15 +7780,13 @@ def test_move_tasks_all_succeed(service, principal, mock_dav_client):
 
     res = service.move_tasks("MCP-World", ["t1", "t2", "t3"], "Archiv")
 
-    assert res["list_name"] == "MCP-World"
-    assert (res["succeeded"], res["failed"]) == (3, 0)
-    assert res["results"][0] == {
-        "uid": "t1",
-        "status": "ok",
-        "from": "MCP-World",
-        "to": "Archiv",
-        "method": "MOVE",
-    }
+    assert set(res) == {"tasks"}
+    assert [(t["uid"], t["list"]) for t in res["tasks"]] == [
+        ("t1", "Archiv"),
+        ("t2", "Archiv"),
+        ("t3", "Archiv"),
+    ]
+    assert len(_move_requests(mock_dav_client)) == 3
 
 
 def test_move_tasks_resolves_each_list_once(service, principal, mock_dav_client):
@@ -7214,7 +7798,7 @@ def test_move_tasks_resolves_each_list_once(service, principal, mock_dav_client)
     service.move_tasks("MCP-World", ["t1", "t2", "t3"], "Archiv")
 
     # One listing for the target, served from cache for the source - not two
-    # name resolutions per task, which is the whole point over move_task.
+    # name resolutions per task.
     assert principal.calendars.call_count == 1
 
 
@@ -7233,13 +7817,9 @@ def test_move_tasks_reports_one_failure_and_moves_the_rest(service, principal, m
 
     res = service.move_tasks("MCP-World", ["t1", "t2", "t3"], "Archiv")
 
-    assert (res["succeeded"], res["failed"]) == (2, 1)
-    assert res["results"][1] == {
-        "uid": "t2",
-        "status": "error",
-        "error": "Task 't2' was not found.",
-    }
-    assert res["results"][2]["method"] == "MOVE"
+    assert [t["uid"] for t in res["tasks"]] == ["t1", "t3"]
+    assert res["failed"] == [{"uid": "t2", "error": "Task 't2' was not found."}]
+    assert len(_move_requests(mock_dav_client)) == 2
 
 
 def test_move_tasks_reports_a_uid_already_in_the_target(service, principal, mock_dav_client):
@@ -7251,15 +7831,9 @@ def test_move_tasks_reports_a_uid_already_in_the_target(service, principal, mock
 
     res = service.move_tasks("MCP-World", ["t1"], "Archiv")
 
-    assert res["results"] == [
-        {
-            "uid": "t1",
-            "status": "ok",
-            "from": "MCP-World",
-            "to": "Archiv",
-            "method": "already_there",
-        }
-    ]
+    assert [(t["uid"], t["list"]) for t in res["tasks"]] == [("t1", "Archiv")]
+    assert "failed" not in res
+    assert _move_requests(mock_dav_client) == []
 
 
 def test_move_tasks_retries_a_gateway_status_instead_of_copying(
@@ -7272,7 +7846,8 @@ def test_move_tasks_retries_a_gateway_status_instead_of_copying(
 
     res = service.move_tasks("MCP-World", ["t1"], "Archiv")
 
-    assert res["results"][0]["method"] == "MOVE"
+    assert [t["uid"] for t in res["tasks"]] == ["t1"]
+    assert len(_move_requests(mock_dav_client)) == 2
     retry_sleep.assert_called_once()
     target.save_todo.assert_not_called()
 
@@ -7288,7 +7863,8 @@ def test_move_tasks_retry_finds_a_move_whose_answer_was_lost(
 
     res = service.move_tasks("MCP-World", ["t1"], "Archiv")
 
-    assert res["results"][0]["method"] == "already_there"
+    assert [t["uid"] for t in res["tasks"]] == ["t1"]
+    assert len(_move_requests(mock_dav_client)) == 1
     target.save_todo.assert_not_called()
 
 
@@ -7319,9 +7895,9 @@ def test_move_tasks_records_a_target_clash_and_carries_on(service, principal, mo
 
     res = service.move_tasks("MCP-World", ["t1", "t2"], "Archiv")
 
-    assert (res["succeeded"], res["failed"]) == (1, 1)
-    assert "already exists in target" in res["results"][0]["error"]
-    assert res["results"][1]["method"] == "MOVE"
+    assert [t["uid"] for t in res["tasks"]] == ["t2"]
+    assert [f["uid"] for f in res["failed"]] == ["t1"]
+    assert "already exists in target" in res["failed"][0]["error"]
 
 
 def test_move_tasks_falls_back_to_copying_when_the_server_refuses_move(
@@ -7338,7 +7914,7 @@ def test_move_tasks_falls_back_to_copying_when_the_server_refuses_move(
 
     res = service.move_tasks("MCP-World", ["t1"], "Archiv")
 
-    assert res["results"][0]["method"] == "copied"
+    assert [t["uid"] for t in res["tasks"]] == ["t1"]
     target.save_todo.assert_called_once()
     service._client.delete.assert_called_once_with(str(obj.url))
 
@@ -7363,12 +7939,15 @@ def test_move_tasks_auth_failure_aborts_the_batch(service, principal, mock_dav_c
 
 def test_move_tasks_into_the_same_list_is_a_no_op(service, principal, mock_dav_client):
     source, _ = _batch_move_task_calendars(principal)
+    source.get_todo_by_uid.return_value = _movable("t1")
     mock_dav_client.return_value.request.side_effect = _move_responder()
 
     res = service.move_tasks("MCP-World", ["t1"], "MCP-World")
 
-    assert res["results"][0]["method"] == "MOVE"
-    source.get_todo_by_uid.assert_not_called()
+    assert [(t["uid"], t["list"]) for t in res["tasks"]] == [("t1", "MCP-World")]
+    assert _move_requests(mock_dav_client) == []
+    source.save_todo.assert_not_called()
+    service._client.delete.assert_not_called()
 
 
 def test_move_tasks_unknown_target_list_rejected(service, principal):
@@ -7392,8 +7971,8 @@ def test_move_tasks_occurrence_uid_fails_only_its_own_entry(service, principal, 
 
     res = service.move_tasks("MCP-World", ["series#2026-07-27", "t1"], "Archiv")
 
-    assert (res["succeeded"], res["failed"]) == (1, 1)
-    assert "single occurrences cannot be edited" in res["results"][0]["error"]
+    assert [t["uid"] for t in res["tasks"]] == ["t1"]
+    assert "single occurrences cannot be edited" in res["failed"][0]["error"]
 
 
 # --- the paths that translate before they retry ---
@@ -7440,7 +8019,7 @@ def test_move_tasks_retries_a_timeout_while_reading_the_source(
 
     res = service.move_tasks("MCP-World", ["t1"], "Archiv")
 
-    assert res["results"][0]["method"] == "MOVE"
+    assert [t["uid"] for t in res["tasks"]] == ["t1"]
     retry_sleep.assert_called_once()
 
 
@@ -7461,10 +8040,10 @@ def test_a_copy_that_got_no_answer_is_not_retried_and_says_so(
     target.save_todo.side_effect = _put_error(502)
     mock_dav_client.return_value.request.side_effect = _move_responder(405)
 
-    res = service.move_tasks("MCP-World", ["t1"], "Archiv")
+    with pytest.raises(ObjectMoveError) as exc_info:
+        service.move_tasks("MCP-World", ["t1"], "Archiv")
 
-    assert res["failed"] == 1
-    error = res["results"][0]["error"]
+    error = str(exc_info.value)
     assert "may or may not have arrived" in error
     assert "was kept" in error
     target.save_todo.assert_called_once()
@@ -7481,9 +8060,9 @@ def test_a_copy_the_server_plainly_refused_still_says_the_original_is_safe(
     target.save_todo.side_effect = _put_error(400)
     mock_dav_client.return_value.request.side_effect = _move_responder(405)
 
-    res = service.move_tasks("MCP-World", ["t1"], "Archiv")
+    with pytest.raises(ObjectMoveError, match="left untouched"):
+        service.move_tasks("MCP-World", ["t1"], "Archiv")
 
-    assert "left untouched" in res["results"][0]["error"]
     assert_not_deleted(service, obj)
 
 
@@ -7744,17 +8323,14 @@ def test_list_calendars_same_named_calendars_are_never_served_from_the_cache(ser
 
     result = service.list_calendars()
 
-    assert [entry["url"] for entry in result] == [
-        "https://cloud.example.com/dav/e1/",
-        "https://cloud.example.com/dav/e2/",
-    ]
+    assert [entry["name"] for entry in result] == ["Events", "Events"]
     with pytest.raises(TaskMcpError, match="ambiguous"):
         service.get_event("Events", "event-1")
 
 
 @pytest.mark.parametrize("name", ["", "   "])
 def test_create_calendar_requires_a_display_name(service, name):
-    with pytest.raises(InvalidEventDataError, match="display_name is required"):
+    with pytest.raises(InvalidEventDataError, match="name is required"):
         service.create_calendar(name)
 
 
@@ -7800,7 +8376,7 @@ def test_delete_calendar_ambiguous_name_deletes_nothing(service, principal):
 
 def test_update_calendar_rejects_an_empty_new_name(service):
     with pytest.raises(InvalidEventDataError, match="must not be empty"):
-        service.update_calendar("Events", new_display_name="  ")
+        service.update_calendar("Events", new_name="  ")
 
 
 def test_update_calendar_rejects_an_invalid_color(service):
@@ -7833,7 +8409,7 @@ def test_update_calendar_translates_a_failing_write(service, principal):
     principal.calendars.return_value = [event_cal]
 
     with pytest.raises(TaskMcpError):
-        service.update_calendar("Events", new_display_name="Work")
+        service.update_calendar("Events", new_name="Work")
 
 
 # --- list_events with a one-sided range ---
@@ -7881,19 +8457,21 @@ def _hello_event_fields() -> event_mapping.EventFields:
 _EVENT_OPERATIONS = [
     pytest.param(lambda s: s.get_event("Events", "e1"), "event_by_uid", id="get_event"),
     pytest.param(
-        lambda s: s.create_event("Events", _hello_event_fields()), "save_event", id="create_event"
+        lambda s: s.create_events("Events", [_hello_event_fields()]),
+        "save_event",
+        id="create_events",
     ),
     pytest.param(
-        lambda s: s.update_event("Events", "e1", event_mapping.EventFields(title="New")),
+        lambda s: s.update_events("Events", ["e1"], event_mapping.EventFields(title="New")),
         "event_by_uid",
-        id="update_event",
+        id="update_events",
     ),
     pytest.param(
         lambda s: s.respond_to_event("Events", "e1", "accepted"),
         "event_by_uid",
         id="respond_to_event",
     ),
-    pytest.param(lambda s: s.delete_event("Events", "e1"), "event_by_uid", id="delete_event"),
+    pytest.param(lambda s: s.delete_events("Events", ["e1"]), "event_by_uid", id="delete_events"),
 ]
 
 
@@ -7928,7 +8506,7 @@ def test_create_event_in_unknown_calendar_while_saving(service, principal):
     principal.calendars.return_value = [event_cal]
 
     with pytest.raises(CalendarNotFoundError):
-        service.create_event("Events", _hello_event_fields())
+        service.create_events("Events", [_hello_event_fields()])
 
 
 def test_list_events_translates_generic_exception(service, principal):
@@ -7965,7 +8543,7 @@ def test_list_events_reraises_ambiguity_of_a_named_calendar(service, principal):
 def _link_calendars(principal) -> tuple[MagicMock, MagicMock]:
     task_list = _make_calendar("Tasks", "https://cloud.example.com/dav/t/", components=["VTODO"])
     event_cal = _make_calendar("Events", "https://cloud.example.com/dav/e/", components=["VEVENT"])
-    task_list.get_todo_by_uid.return_value = MagicMock()
+    task_list.get_todo_by_uid.return_value = _task_obj("t1")
     event_cal.event_by_uid.return_value = _make_event_obj()
     event_cal.events.return_value = []
     principal.calendars.return_value = [task_list, event_cal]
@@ -7974,7 +8552,6 @@ def _link_calendars(principal) -> tuple[MagicMock, MagicMock]:
 
 _LINK_CALLS = [
     pytest.param(lambda s: s.link_task_to_event("Tasks", "t1", "Events", "e1"), id="link"),
-    pytest.param(lambda s: s.list_events_for_task("Tasks", "t1"), id="list_for_task"),
 ]
 
 
@@ -8016,30 +8593,30 @@ def test_link_task_to_event_reraises_ambiguity_of_the_calendar(service, principa
         service.link_task_to_event("Tasks", "t1", "Events", "e1")
 
 
-def test_list_events_for_task_translates_generic_exception_from_a_calendar(service, principal):
+def test_list_events_by_linked_task_translates_a_calendar_failure(service, principal):
     _, event_cal = _link_calendars(principal)
     event_cal.events.side_effect = RuntimeError("boom")
 
     with pytest.raises(TaskMcpError):
-        service.list_events_for_task("Tasks", "t1")
+        service.list_events(linked_task="t1")
 
 
-def test_list_events_for_task_not_found_while_querying_all_calendars(service, principal):
+def test_list_events_by_linked_task_not_found_while_querying_all_calendars(service, principal):
     _, event_cal = _link_calendars(principal)
     event_cal.events.side_effect = caldav_error.NotFoundError("gone")
 
     with pytest.raises(CalendarNotFoundError):
-        service.list_events_for_task("Tasks", "t1")
+        service.list_events(linked_task="t1")
 
 
-def test_list_events_for_task_reraises_ambiguity_of_a_named_calendar(service, principal):
+def test_list_events_by_linked_task_reraises_ambiguity_of_a_named_calendar(service, principal):
     _link_calendars(principal)
     principal.calendars.return_value.append(
         _make_calendar("Events", "https://cloud.example.com/dav/e2/", components=["VEVENT"])
     )
 
     with pytest.raises(TaskMcpError, match="ambiguous"):
-        service.list_events_for_task("Tasks", "t1", calendar_names=["Events"])
+        service.list_events(linked_task="t1", calendar_names=["Events"])
 
 
 # --- get_agenda with named task lists ---
@@ -8204,7 +8781,7 @@ def test_move_probes_the_target_before_calling_the_uid_missing(service, principa
     target.get_todo_by_uid.side_effect = RuntimeError("boom")
 
     with pytest.raises(TaskMcpError) as exc_info:
-        service.move_task("SourceList", "task1", "TargetList")
+        service.move_tasks("SourceList", ["task1"], "TargetList")
 
     # The probe's own failure is what gets reported, not "task not found".
     assert not isinstance(exc_info.value, TaskNotFoundError)
@@ -8216,7 +8793,7 @@ def test_move_reraises_a_clean_error_from_the_target_probe(service, principal, m
     target.get_todo_by_uid.side_effect = AuthenticationFailedError("no")
 
     with pytest.raises(AuthenticationFailedError):
-        service.move_task("SourceList", "task1", "TargetList")
+        service.move_tasks("SourceList", ["task1"], "TargetList")
 
 
 def test_move_reraises_a_clean_error_from_reading_the_source(service, principal, mock_dav_client):
@@ -8224,7 +8801,7 @@ def test_move_reraises_a_clean_error_from_reading_the_source(service, principal,
     source.get_todo_by_uid.side_effect = AuthenticationFailedError("no")
 
     with pytest.raises(AuthenticationFailedError):
-        service.move_task("SourceList", "task1", "TargetList")
+        service.move_tasks("SourceList", ["task1"], "TargetList")
 
     assert _move_requests(mock_dav_client) == []
 
@@ -8235,7 +8812,7 @@ def test_move_destination_gets_a_slash_when_the_target_url_lacks_one(
     _move_task_calendars(principal, mock_dav_client)
     principal.calendars.return_value[1].url = "https://cloud.example.com/dav/target"
 
-    service.move_task("SourceList", "task1", "TargetList")
+    service.move_tasks("SourceList", ["task1"], "TargetList")
 
     (_, method, _, headers), _ = mock_dav_client.return_value.request.call_args
     assert method == "MOVE"
@@ -8247,7 +8824,7 @@ def test_move_reraises_a_clean_error_from_the_move_request(service, principal, m
     mock_dav_client.return_value.request.side_effect = AuthenticationFailedError("no")
 
     with pytest.raises(AuthenticationFailedError):
-        service.move_task("SourceList", "task1", "TargetList")
+        service.move_tasks("SourceList", ["task1"], "TargetList")
 
     target.save_todo.assert_not_called()
 
@@ -8259,7 +8836,7 @@ def test_move_rejected_with_an_unexpected_status_does_not_fall_back_to_copying(
     source, target = _move_task_calendars(principal, mock_dav_client, status=status)
 
     with pytest.raises(TaskMcpError, match=f"HTTP {status}"):
-        service.move_task("SourceList", "task1", "TargetList")
+        service.move_tasks("SourceList", ["task1"], "TargetList")
 
     target.save_todo.assert_not_called()
     assert_not_deleted(service, source.get_todo_by_uid.return_value)
@@ -8270,7 +8847,7 @@ def test_move_fallback_translates_a_failing_target_precheck(service, principal, 
     target.get_todo_by_uid.side_effect = RuntimeError("boom")
 
     with pytest.raises(TaskMcpError):
-        service.move_task("SourceList", "task1", "TargetList")
+        service.move_tasks("SourceList", ["task1"], "TargetList")
 
     target.save_todo.assert_not_called()
     assert_not_deleted(service, todo_obj)
@@ -8283,7 +8860,7 @@ def test_move_fallback_reraises_a_clean_error_from_the_target_precheck(
     target.get_todo_by_uid.side_effect = AuthenticationFailedError("no")
 
     with pytest.raises(AuthenticationFailedError):
-        service.move_task("SourceList", "task1", "TargetList")
+        service.move_tasks("SourceList", ["task1"], "TargetList")
 
     target.save_todo.assert_not_called()
     assert_not_deleted(service, todo_obj)
@@ -8297,7 +8874,7 @@ def test_move_fallback_reraises_a_clean_error_from_the_copy_write(
     target.save_todo.side_effect = AuthenticationFailedError("no")
 
     with pytest.raises(AuthenticationFailedError):
-        service.move_task("SourceList", "task1", "TargetList")
+        service.move_tasks("SourceList", ["task1"], "TargetList")
 
     assert_not_deleted(service, todo_obj)
 
@@ -8312,7 +8889,7 @@ def test_move_fallback_reraises_a_clean_error_from_the_read_back(
     ]
 
     with pytest.raises(AuthenticationFailedError):
-        service.move_task("SourceList", "task1", "TargetList")
+        service.move_tasks("SourceList", ["task1"], "TargetList")
 
     assert_not_deleted(service, todo_obj)
 
@@ -8321,11 +8898,11 @@ def test_move_fallback_reraises_a_clean_error_from_deleting_the_original(
     service, principal, mock_dav_client
 ):
     _, target, todo_obj = _copy_fallback_move(principal, mock_dav_client)
-    target.get_todo_by_uid.side_effect = [caldav_error.NotFoundError(), MagicMock()]
+    target.get_todo_by_uid.side_effect = [caldav_error.NotFoundError(), _source_task("task1")]
     service._client.delete.side_effect = AuthenticationFailedError("no")
 
     with pytest.raises(AuthenticationFailedError):
-        service.move_task("SourceList", "task1", "TargetList")
+        service.move_tasks("SourceList", ["task1"], "TargetList")
 
 
 def test_move_into_an_ambiguous_target_name_moves_nothing(service, principal, mock_dav_client):
@@ -8335,7 +8912,7 @@ def test_move_into_an_ambiguous_target_name_moves_nothing(service, principal, mo
     )
 
     with pytest.raises(TaskMcpError, match="ambiguous"):
-        service.move_task("SourceList", "task1", "TargetList")
+        service.move_tasks("SourceList", ["task1"], "TargetList")
 
     source.get_todo_by_uid.assert_not_called()
     assert _move_requests(mock_dav_client) == []
@@ -8384,7 +8961,7 @@ def test_delete_event_unknown_uid(service, principal):
     principal.calendars.return_value = [event_cal]
 
     with pytest.raises(EventNotFoundError, match="missing"):
-        service.delete_event("Events", "missing")
+        service.delete_events("Events", ["missing"])
 
 
 def test_link_task_to_event_unknown_event_uid(service, principal):
@@ -8440,7 +9017,7 @@ def _refuse_deletes(dav_client: MagicMock, *, still_there: bool = True) -> None:
 def _shared_calendar(principal: MagicMock) -> MagicMock:
     calendar = _make_calendar("Shared", components=["VEVENT", "VTODO"])
     calendar.event_by_uid.side_effect = lambda uid: _make_event_obj()
-    calendar.get_todo_by_uid.side_effect = lambda uid: MagicMock()
+    calendar.get_todo_by_uid.side_effect = lambda uid: _task_obj(uid)
     principal.calendars.return_value = [calendar]
     return calendar
 
@@ -8448,12 +9025,12 @@ def _shared_calendar(principal: MagicMock) -> MagicMock:
 @pytest.mark.parametrize(
     "delete",
     [
-        lambda service: service.delete_event("Shared", "u1"),
+        lambda service: service.delete_events("Shared", ["u1"]),
         lambda service: service.delete_events("Shared", ["u1", "u2"]),
-        lambda service: service.delete_task("Shared", "u1"),
+        lambda service: service.delete_tasks("Shared", ["u1"]),
         lambda service: service.delete_tasks("Shared", ["u1", "u2"]),
     ],
-    ids=["delete_event", "delete_events", "delete_task", "delete_tasks"],
+    ids=["one_event", "events", "one_task", "tasks"],
 )
 def test_refused_delete_is_reported_not_counted_as_success(service, principal, dav_client, delete):
     _shared_calendar(principal)
@@ -8471,7 +9048,7 @@ def test_delete_404_for_an_object_that_is_really_gone_succeeds(service, principa
     _shared_calendar(principal)
     _refuse_deletes(dav_client, still_there=False)
 
-    service.delete_event("Shared", "u1")
+    service.delete_events("Shared", ["u1"])
 
     assert dav_client.request.call_args.args[1] == "GET"
 
@@ -8479,7 +9056,7 @@ def test_delete_404_for_an_object_that_is_really_gone_succeeds(service, principa
 def test_accepted_delete_costs_no_extra_request(service, principal, dav_client):
     _shared_calendar(principal)
 
-    service.delete_event("Shared", "u1")
+    service.delete_events("Shared", ["u1"])
 
     assert "GET" not in [call.args[1] for call in dav_client.request.call_args_list]
 
@@ -8492,7 +9069,7 @@ def test_delete_is_not_reported_as_done_when_the_check_gets_no_answer(
     dav_client.request.return_value = _response(502, "Bad Gateway")
 
     with pytest.raises(TransientServerError):
-        service.delete_event("Shared", "u1")
+        service.delete_events("Shared", ["u1"])
 
 
 def test_batch_delete_retries_a_gateway_error(service, principal, dav_client):
@@ -8501,7 +9078,7 @@ def test_batch_delete_retries_a_gateway_error(service, principal, dav_client):
 
     result = service.delete_events("Shared", ["u1"])
 
-    assert result["succeeded"] == 1
+    assert len(result["events"]) == 1
     assert dav_client.delete.call_count == 2
 
 
@@ -8510,8 +9087,8 @@ def test_refused_write_names_the_read_only_share(service, principal):
     calendar.save_event.side_effect = caldav_error.PutError("404 Not Found\n\n<xml/>")
 
     with pytest.raises(ReadOnlyCollectionError, match="nothing was written.*read-only"):
-        service.create_event(
-            "Shared", event_mapping.EventFields(title="New", start="2027-01-10T10:00:00")
+        service.create_events(
+            "Shared", [event_mapping.EventFields(title="New", start="2027-01-10T10:00:00")]
         )
 
 
@@ -8525,7 +9102,7 @@ def test_refused_move_says_where_the_task_is(service, principal, dav_client, mov
     )
 
     with pytest.raises(ObjectMoveError) as exc_info:
-        service.move_task("Source", "task1", "Target")
+        service.move_tasks("Source", ["task1"], "Target")
 
     if move_status == 404:
         assert "still in 'Source'" in str(exc_info.value)
@@ -8539,11 +9116,10 @@ def _move_fixture(principal: MagicMock) -> tuple[MagicMock, MagicMock, MagicMock
     source = _make_calendar("Source", url="https://cloud.example.com/dav/source/")
     target = _make_calendar("Target", url="https://cloud.example.com/dav/target/")
     principal.calendars.return_value = [source, target]
-    todo_obj = MagicMock()
-    todo_obj.url = "https://cloud.example.com/dav/source/task1.ics"
+    todo_obj = _source_task("task1")
     todo_obj.icalendar_instance = Calendar()
     source.get_todo_by_uid.return_value = todo_obj
-    target.get_todo_by_uid.side_effect = [caldav_error.NotFoundError(), MagicMock()]
+    target.get_todo_by_uid.side_effect = [caldav_error.NotFoundError(), _source_task("task1")]
     return source, target, todo_obj
 
 
@@ -8570,3 +9146,177 @@ def test_list_calendars_reports_read_only(service, principal, dav_client, grante
     )
 
     assert service.list_calendars()[0]["read_only"] is expected
+
+
+# --- fixes from the review before 1.0 ---
+
+
+def test_exception_dates_of_an_all_day_series_can_be_replaced(service, principal):
+    task = _todo_obj("t", title="T", start_date="2027-01-04", recurrence="FREQ=WEEKLY")
+    _list_of(principal, task)
+
+    result = service.update_tasks(
+        "Personal", ["t"], mapping.TaskFields(exception_dates=["2027-01-11"])
+    )
+
+    assert result["tasks"][0]["exception_dates"] == ["2027-01-11"]
+
+
+def test_a_repeated_attempt_accepts_what_the_first_one_did(service, principal):
+    """The write was carried out, only its answer got lost."""
+    task = _todo_obj(
+        "t",
+        title="T",
+        start_date="2027-01-04",
+        recurrence="FREQ=WEEKLY",
+        exception_dates=["2027-01-11"],
+    )
+    task.save.side_effect = [caldav_client_module._http_errors.ConnectionError("lost"), None]
+    _list_of(principal, task)
+
+    result = service.update_tasks(
+        "Personal", ["t"], mapping.TaskFields(remove_exception_dates=["2027-01-11"])
+    )
+
+    assert result["tasks"][0]["exception_dates"] == []
+    assert task.save.call_count == 2
+
+
+def test_move_gives_a_task_its_new_parent_even_if_the_old_one_is_there(
+    service, principal, mock_dav_client
+):
+    child = _source_task("child1", parent="old")
+    _move_server(
+        principal, mock_dav_client, child, in_target=(_source_task("old"), _source_task("new"))
+    )
+
+    result = service.move_tasks("SourceList", ["child1"], "TargetList", parent_task="new")
+
+    assert result["tasks"][0]["parent_uid"] == "new"
+
+
+def _all_day_event(day: str) -> MagicMock:
+    event = Event()
+    event.add("uid", f"all-day-{day}")
+    event_mapping.apply_event_fields(
+        event, event_mapping.EventFields(title="Holiday", start=day, end=day)
+    )
+    return _make_event_obj(event)
+
+
+@pytest.mark.parametrize(
+    ("zone", "start", "end", "busy"),
+    [
+        ("Asia/Tokyo", "2027-01-12T08:00", "2027-01-12T09:00", True),
+        ("America/New_York", "2027-01-12T20:00", "2027-01-12T21:00", True),
+        ("Europe/Berlin", "2027-01-12T00:00", "2027-01-12T00:45", True),
+        ("Europe/Berlin", "2027-01-13T00:00", "2027-01-13T06:00", False),
+    ],
+)
+def test_an_all_day_event_counts_for_the_days_of_this_server(
+    service, principal, zone, start, end, busy
+):
+    """The server places it by UTC days, so it is asked for more and the rest is cut."""
+    mapping.set_default_timezone(zone)
+    calendar = _make_calendar("Events", components=["VEVENT"])
+    midnight = datetime(2027, 1, 12, tzinfo=timezone.utc)
+
+    def search(start, end, **kwargs):
+        hit = start < midnight + timedelta(days=1) and end > midnight
+        return [_all_day_event("2027-01-12")] if hit else []
+
+    calendar.search.side_effect = search
+    principal.calendars.return_value = [calendar]
+
+    assert bool(service.get_free_busy(start, end)["busy"]) is busy
+    assert bool(service.list_events(None, start, end, expand=True)) is busy
+
+
+def test_a_finished_date_is_stored_without_a_link_back(service, monkeypatch):
+    """caldav's `save_todo` would write one into the parent task with every completion."""
+    monkeypatch.undo()
+    todo = MagicMock()
+    monkeypatch.setattr(caldav_client_module, "DAVTodo", todo)
+    calendar = MagicMock()
+
+    service._store_finished_date(calendar, _todo_obj("t", title="T").icalendar_component)
+
+    assert todo.call_args.kwargs["parent"] is calendar
+    todo.return_value.save.assert_called_once_with()
+    calendar.save_todo.assert_not_called()
+
+
+# --- VTIMEZONE as Nextcloud's own apps read it ---
+
+
+def _offset_in_ical_js(vtimezone: Any, moment: datetime) -> timedelta:
+    """The offset at a time in UTC, the way ical.js in the Calendar app finds it.
+
+    It takes the first date of each RDATE line, and DTSTART only without any.
+    """
+    changes = []
+    for part in vtimezone.subcomponents:
+        lines = part.get("RDATE", [])
+        dates = [line.dts[0].dt for line in (lines if isinstance(lines, list) else [lines])]
+        changes += [(d - part.TZOFFSETFROM, part.TZOFFSETTO) for d in dates or [part.DTSTART]]
+    return max(change for change in changes if change[0] <= moment)[1]
+
+
+@pytest.mark.parametrize(
+    "zone",
+    [
+        "Europe/Berlin",
+        "America/New_York",
+        "America/Santiago",
+        "Australia/Lord_Howe",
+        "Europe/Dublin",
+        "Europe/Istanbul",
+        "Asia/Kolkata",
+    ],
+)
+def test_the_calendar_app_finds_the_right_offset_in_every_month(zone):
+    tz = ZoneInfo(zone)
+    text = caldav_client_module._vtimezone(tz).to_ical()
+    [vtimezone] = Calendar.from_ical(
+        b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\n" + text + b"END:VCALENDAR\r\n"
+    ).walk("VTIMEZONE")
+
+    for year in (1995, 2026, 2027, 2060, 2099):
+        for month in range(1, 13):
+            moment = datetime(year, month, 15, 12)
+            expected = moment.replace(tzinfo=timezone.utc).astimezone(tz).utcoffset()
+            assert _offset_in_ical_js(vtimezone, moment) == expected, moment
+
+
+def test_a_clock_change_is_given_by_the_clock_before_it():
+    """28 March 2027, 01:00 UTC: 02:00 becomes 03:00 in Berlin."""
+    vtimezone = caldav_client_module._vtimezone(ZoneInfo("Europe/Berlin"))
+
+    before, after = datetime(2027, 3, 28, 0, 59), datetime(2027, 3, 28, 1, 0)
+    assert _offset_in_ical_js(vtimezone, before) == timedelta(hours=1)
+    assert _offset_in_ical_js(vtimezone, after) == timedelta(hours=2)
+
+
+def test_changing_an_event_repairs_the_zone_an_older_version_wrote(service, principal):
+    event = Event()
+    event.add("uid", "event-1")
+    event_mapping.apply_event_fields(
+        event, event_mapping.EventFields(title="S", start="2027-07-15T09:00 America/New_York")
+    )
+    vcal = _wrap_in_vcalendar(event)
+    old = Timezone.from_tzinfo(ZoneInfo("America/New_York"), tzid="America/New_York")
+    foreign = Timezone.from_tzinfo(ZoneInfo("Asia/Tokyo"), tzid="Asia/Tokyo")
+    vcal.subcomponents[:0] = [old, foreign]
+    obj = _make_event_obj(event)
+    obj.icalendar_instance = vcal
+    calendar = _make_calendar("Events", components=["VEVENT"])
+    calendar.event_by_uid.return_value = obj
+    principal.calendars.return_value = [calendar]
+
+    service.update_events("Events", ["event-1"], event_mapping.EventFields(title="New"))
+
+    zones = {str(c["TZID"]): c for c in vcal.walk("VTIMEZONE")}
+    assert sorted(zones) == ["America/New_York", "Asia/Tokyo"]
+    assert _offset_in_ical_js(zones["America/New_York"], datetime(2027, 7, 15)) == timedelta(
+        hours=-4
+    )

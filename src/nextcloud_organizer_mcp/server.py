@@ -11,9 +11,10 @@ import inspect
 import logging
 import sys
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from importlib.metadata import PackageNotFoundError, version
-from typing import Any
+from typing import Annotated, Any
 from urllib.parse import urlparse
 
 import anyio.to_thread
@@ -21,6 +22,7 @@ import fastmcp
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
+from pydantic import BaseModel, Field
 from starlette.routing import Route
 
 from . import event_mapping, mapping, notes_mapping
@@ -30,131 +32,182 @@ from .errors import TaskMcpError
 from .files_client import FilesService
 from .notes_client import NotesService
 from .personal_auth import PersonalAuthProvider
+from .tool_inputs import (
+    AddExceptionDates,
+    AnyCalendar,
+    Attendees,
+    Calendar,
+    EventUids,
+    ExceptionDates,
+    IsGroup,
+    Missing,
+    NewDescription,
+    NewEvents,
+    NewNotes,
+    NewNotesList,
+    NewParentTask,
+    NewRecurrence,
+    NewReminders,
+    NewTags,
+    NewTasks,
+    NoteIds,
+    Priority,
+    Recipient,
+    RemoveExceptionDates,
+    StrList,
+    TaskList,
+    TaskUids,
+    Visibility,
+)
 
 logger = logging.getLogger(__name__)
 
-_EXDATE_COMPACT_THRESHOLD = 10
+#: More skipped dates than this are summarized in a listing.
+_EXDATE_LIMIT = 10
 
-#: `compact=True` truncates free text (description/notes) to this many chars.
-_COMPACT_TEXT_LIMIT = 200
+#: Longer notes and descriptions are cut to this many characters in a listing.
+_TEXT_LIMIT = 200
 
 #: Window applied when list_events is called with neither calendars nor bounds.
 _DEFAULT_EVENT_WINDOW_DAYS = 90
 
-#: Every key a list_events entry can carry - the vocabulary `fields` validates
-#: against. Must track `event_mapping.parse_vevent` plus the "calendar" key the
-#: client layer adds.
-_EVENT_RESULT_KEYS = frozenset(
-    {
-        "uid",
-        "title",
-        "start",
-        "end",
-        "all_day",
-        "location",
-        "description",
-        "tags",
-        "reminders",
-        "status",
-        "visibility",
-        "recurrence",
-        "exception_dates",
-        "url",
-        "linked_tasks",
-        "recurrence_id",
-        "calendar",
-        "organizer",
-        "attendees",
+Color = Annotated[str | None, Field(description='"#RRGGBB".')]
+
+
+def _without_empty(row: dict[str, Any], keep: Sequence[str] = ()) -> dict[str, Any]:
+    """Leave out empty values. 0 and False are values and stay."""
+    return {
+        key: value
+        for key, value in row.items()
+        if key in keep or not (value is None or value == [] or value == "")
     }
-)
-
-#: Every key a list_tasks entry can carry - tracks `mapping.parse_vtodo` plus
-#: the "list"/"list_url" keys the client layer adds.
-_TASK_RESULT_KEYS = frozenset(
-    {
-        "uid",
-        "title",
-        "start_date",
-        "due_date",
-        "priority",
-        "progress_percent",
-        "status",
-        "visibility",
-        "location",
-        "url",
-        "tags",
-        "reminders",
-        "notes",
-        "parent_uid",
-        "recurrence",
-        "exception_dates",
-        "recurrence_id",
-        "series_uid",
-        "list",
-        "list_url",
-    }
-)
 
 
-def _slim_rows(
-    rows: list[dict[str, Any]],
-    *,
-    fields: list[str] | None,
-    compact: bool,
-    valid_keys: frozenset[str],
-    text_key: str,
-    detail_tool: str,
-    compact_drop: frozenset[str] = frozenset(),
-) -> list[dict[str, Any]]:
-    """Apply the `fields` whitelist and/or `compact` mode to listing results.
+def _given(values: BaseModel | dict[str, Any]) -> dict[str, Any]:
+    """The inputs a caller filled in.
 
-    `fields` keeps only the named keys (validated against `valid_keys`, so a
-    typo errors instead of silently returning nothing). `compact` then drops
-    keys whose value is None/[]/"" plus everything in `compact_drop`, and
-    truncates `text_key` to `_COMPACT_TEXT_LIMIT` characters. A key the caller
-    whitelisted explicitly is exempt from `compact_drop` - asking for it wins.
-
-    An empty `fields` list means "no whitelist", not "no keys": the only other
-    reading returns a row of nothing per result, which no caller can want, and
-    MCP clients routinely send `[]` for an array parameter they mean to leave
-    unset. (`list_names=[]` reads the other way - an empty *scope* returns
-    no rows, which is a coherent answer - so the two differ deliberately.)
-
-    Falsy-but-real values survive: the emptiness test is `== []`/`== ""`
-    against those two literals only, so `progress_percent=0` and
-    `all_day=False` are kept, and `exception_dates` already summarized into
-    a dict by `list_events` is kept too.
+    Clients send "" or [] for an input they mean to leave out, so an empty
+    value never changes anything. Removing one takes `clear_fields`.
     """
-    if isinstance(fields, str):
-        fields = [fields]
-    if fields:
-        unknown = sorted(set(fields) - valid_keys)
+    if isinstance(values, BaseModel):
+        values = values.model_dump(exclude_none=True)
+    return _without_empty(values)
+
+
+@dataclass(frozen=True)
+class _Rows:
+    """How tasks or events look in every answer that is not about a single one."""
+
+    rows_key: str
+    text_key: str
+    detail_tool: str
+    #: Every key a row can carry, for checking `fields`. Must track
+    #: `mapping.parse_vtodo`/`event_mapping.parse_vevent` plus what the client
+    #: layer adds.
+    keys: frozenset[str]
+
+    def short(
+        self, rows: list[dict[str, Any]], fields: Sequence[str] | None = None
+    ) -> list[dict[str, Any]]:
+        """Leave out empty values and cut what is long.
+
+        `fields` keeps only the named keys, and a key named there is returned
+        in full. An empty list means no selection, because clients send [] for
+        an input they mean to leave out.
+        """
+        wanted = set(fields or ())
+        unknown = sorted(wanted - self.keys)
         if unknown:
             raise ToolError(
                 f"Unknown fields entries: {', '.join(unknown)}. "
-                f"Valid field names: {', '.join(sorted(valid_keys))}"
+                f"Valid field names: {', '.join(sorted(self.keys))}"
             )
-        wanted = set(fields)
-        rows = [{key: value for key, value in row.items() if key in wanted} for row in rows]
-        compact_drop = compact_drop - wanted
-    if not compact:
-        return rows
-    slimmed: list[dict[str, Any]] = []
-    for row in rows:
-        out: dict[str, Any] = {}
-        for key, value in row.items():
-            if key in compact_drop:
-                continue
-            if value is None or value == [] or value == "":
-                continue
-            if key == text_key and isinstance(value, str) and len(value) > _COMPACT_TEXT_LIMIT:
-                value = (
-                    value[:_COMPACT_TEXT_LIMIT] + f"… [truncated, {len(value)} characters total - "
-                    f"get the full text via {detail_tool}]"
-                )
-            out[key] = value
-        slimmed.append(out)
-    return slimmed
+        return [self._short_row(row, wanted) for row in rows]
+
+    def _short_row(self, row: dict[str, Any], wanted: set[str]) -> dict[str, Any]:
+        row = _without_empty(row)
+        if wanted:
+            row = {key: value for key, value in row.items() if key in wanted}
+        text = row.get(self.text_key)
+        if text and len(text) > _TEXT_LIMIT and self.text_key not in wanted:
+            row[self.text_key] = (
+                f"{text[:_TEXT_LIMIT]}… [cut, {len(text)} characters, "
+                f"{self.detail_tool} returns all]"
+            )
+        skipped = row.get("exception_dates") or []
+        if len(skipped) > _EXDATE_LIMIT and "exception_dates" not in wanted:
+            row["exception_dates"] = {"count": len(skipped), "first": skipped[:5]}
+        return row
+
+    def answer(self, result: dict[str, Any]) -> dict[str, Any]:
+        """The common answer of a tool that changed something, see `batch.answer`."""
+        return {**result, self.rows_key: self.short(result[self.rows_key])}
+
+
+_TASK_ROWS = _Rows(
+    rows_key="tasks",
+    text_key="notes",
+    detail_tool="get_task",
+    keys=frozenset(
+        {
+            "uid",
+            "title",
+            "list",
+            "status",
+            "due_date",
+            "start_date",
+            "priority",
+            "progress_percent",
+            "tags",
+            "reminders",
+            "notes",
+            "visibility",
+            "location",
+            "url",
+            "parent_uid",
+            "recurrence",
+            "exception_dates",
+            "recurrence_id",
+            "series_uid",
+            "completed_date",
+            "nextcloud_link",
+        }
+    ),
+)
+
+_EVENT_ROWS = _Rows(
+    rows_key="events",
+    text_key="description",
+    detail_tool="get_event",
+    keys=frozenset(
+        {
+            "uid",
+            "title",
+            "calendar",
+            "start",
+            "end",
+            "all_day",
+            "location",
+            "description",
+            "tags",
+            "reminders",
+            "status",
+            "visibility",
+            "recurrence",
+            "exception_dates",
+            "recurrence_id",
+            "url",
+            "linked_tasks",
+            "organizer",
+            "attendees",
+            "nextcloud_link",
+        }
+    ),
+)
+
+
+def _note_answer(result: dict[str, Any]) -> dict[str, Any]:
+    return {**result, "notes": [_without_empty(row) for row in result["notes"]]}
 
 
 # MCP tool annotations (spec: ToolAnnotations). These are behaviour *hints* for
@@ -282,6 +335,13 @@ def _add_prefixed_discovery_routes(mcp: FastMCP, auth: PersonalAuthProvider) -> 
             mcp.custom_route(route.path, methods=sorted(route.methods or ()))(route.endpoint)
 
 
+#: Told to clients once, only when NEXTCLOUD_LINKS is on.
+_LINK_INSTRUCTIONS = (
+    "Results have a nextcloud_link that opens the item in Nextcloud. When you name an item to the "
+    "user, make its title a Markdown link to it."
+)
+
+
 def build_server(
     settings: Settings,
     service: CalDavService | None = None,
@@ -299,18 +359,22 @@ def build_server(
     """
     mapping.set_default_timezone(settings.default_timezone)
     auth = _build_auth(settings)
-    mcp = FastMCP(name="nextcloud-organizer-mcp", auth=auth)
+    mcp = FastMCP(
+        name="nextcloud-organizer-mcp",
+        auth=auth,
+        instructions=_LINK_INSTRUCTIONS if settings.link_base_url else None,
+    )
     if auth is not None:
         _add_prefixed_discovery_routes(mcp, auth)
 
     def tool(*, annotations: ToolAnnotations) -> Callable[[Callable[..., Any]], Any]:
         """`mcp.tool` with the full docstring as the tool description.
 
-        FastMCP 4 parses Google-style docstrings and keeps only the summary line
-        as the description, turning the Args entries into schema property
-        descriptions and dropping Returns: and everything after Args:. Those
-        sections tell a model what a result contains and how dates and
-        timezones are read, so pass the whole docstring, as FastMCP 2 did.
+        FastMCP 4 parses docstrings and may keep only their first part. What
+        follows tells a model what a result contains, so the whole text is
+        passed. Inputs are explained in their type (`tool_inputs`), not here:
+        that text goes into the schema, and saying it twice costs every
+        conversation the same tokens twice.
         """
 
         def register(fn: Callable[..., Any]) -> Any:
@@ -323,6 +387,7 @@ def build_server(
         username=settings.caldav_username,
         password=settings.caldav_password,
         timeout=settings.caldav_timeout_seconds,
+        link_base=settings.link_base_url,
     )
     notes_svc = notes_service or NotesService(
         base_url=settings.notes_base_url,
@@ -331,825 +396,411 @@ def build_server(
         # Shared with CalDAV's timeout - both are just "how long to wait for
         # a Nextcloud HTTP request", not worth a second env var for.
         timeout=settings.caldav_timeout_seconds,
+        link_base=settings.link_base_url,
     )
 
     @tool(annotations=_READ_ONLY)
     async def list_task_lists() -> list[dict[str, Any]]:
-        """List all available Nextcloud task lists.
+        """List all task lists.
 
-        Returns:
-            A list of {"name": display name, "url": internal CalDAV URL/ID,
-            "read_only": true if tasks in it cannot be changed (null if
-            unknown)} dicts.
+        Returns one {"name", "read_only"} per list. read_only is true if its tasks cannot be
+        changed, null if unknown.
         """
         return await _call(caldav_service.list_task_lists)
 
     @tool(annotations=_CREATE)
-    async def create_task_list(display_name: str) -> dict[str, str]:
-        """Create a new Nextcloud task list (a CalDAV calendar collection supporting VTODO).
+    async def create_task_list(name: str) -> dict[str, Any]:
+        """Create a task list.
 
-        Args:
-            display_name: Display name for the new task list. A URL-safe
-                collection id is generated from it automatically; if that id
-                collides with an existing collection, or another list
-                already has this exact display name, the call fails instead
-                of silently reusing/overwriting the existing list.
+        Fails if a list with this name already exists, ignoring case.
 
-        Returns:
-            {"name": display name, "url": internal CalDAV URL/ID} for the new
-            list.
+        Returns {"name"}.
         """
-        return await _call(caldav_service.create_task_list, display_name)
+        return await _call(caldav_service.create_task_list, name)
 
     @tool(annotations=_MODIFY)
-    async def delete_task_list(list_name: str) -> dict[str, str]:
-        """Permanently delete a Nextcloud task list and every task inside it.
+    async def rename_task_list(list_name: str, new_name: str) -> dict[str, Any]:
+        """Rename a task list.
 
-        WARNING: this is irreversible from this server's point of view -
-        deleting the list deletes all of its tasks along with it. Confirm
-        with the user before calling this.
+        Fails if another list already has the new name, ignoring case.
 
-        Args:
-            list_name: Display name of the task list to delete.
-
-        Returns:
-            {"list_name": list_name} on success.
+        Returns {"name"}.
         """
-        await _call(caldav_service.delete_task_list, list_name)
-        return {"list_name": list_name}
+        return await _call(caldav_service.rename_task_list, list_name, new_name)
 
     @tool(annotations=_MODIFY)
-    async def rename_task_list(list_name: str, new_display_name: str) -> dict[str, str]:
-        """Rename a Nextcloud task list. Only its display name changes, not its URL/id.
+    async def delete_task_list(
+        list_name: str,
+        with_tasks: Annotated[bool, Field(description="Also delete the tasks in it.")] = False,
+    ) -> dict[str, Any]:
+        """Delete a task list. Confirm with the user first.
 
-        Args:
-            list_name: Current display name of the task list to rename.
-            new_display_name: New display name for the list. The call fails
-                if another list already has this exact name, instead of
-                silently producing two identically-named lists.
+        If it contains tasks, nothing is deleted and the error says how many. Set with_tasks to
+        delete them too.
 
-        Returns:
-            {"name": new display name, "url": internal CalDAV URL/ID} for the
-            renamed list.
+        The list goes to Nextcloud's trash, and restore_from_trash brings it back with its tasks.
+        If the server has its trash turned off, it is gone for good. A list that someone shared
+        with you is only removed from your account.
+
+        Returns {"name", "tasks"}: the list and how many tasks it had.
         """
-        return await _call(caldav_service.rename_task_list, list_name, new_display_name)
+        return await _call(caldav_service.delete_task_list, list_name, with_tasks)
 
     @tool(annotations=_READ_ONLY)
     async def list_tasks(
-        list_names: list[str] | None = None,
-        only_open: bool = True,
-        due_before: str | None = None,
-        due_after: str | None = None,
-        limit: int | None = None,
-        *,
-        priority: str | None = None,
-        tag: str | None = None,
-        search_text: str | None = None,
-        without_reminder: bool = False,
-        without_visibility: bool = False,
-        without_tags: bool = False,
-        uid_regex: str | None = None,
-        fields: list[str] | None = None,
-        compact: bool = False,
-        list_name: str | None = None,
+        list_names: Annotated[
+            StrList | None, Field(description="Task lists to search. Leave out for all lists.")
+        ] = None,
+        only_open: Annotated[
+            bool, Field(description="Leave out completed and cancelled tasks.")
+        ] = True,
+        due_before: Annotated[
+            str | None,
+            Field(
+                description="Due at or before this ISO 8601 date or time. A date includes the "
+                "whole day."
+            ),
+        ] = None,
+        due_after: Annotated[
+            str | None, Field(description="Due at or after this ISO 8601 date or time.")
+        ] = None,
+        limit: Annotated[int | None, Field(description="Return at most this many tasks.")] = None,
+        priority: Priority = None,
+        tag: Annotated[
+            str | None, Field(description="Has exactly this tag, ignoring case.")
+        ] = None,
+        search_text: Annotated[
+            str | None, Field(description="Text in the title or notes, ignoring case.")
+        ] = None,
+        missing: Missing = None,
+        completed_after: Annotated[
+            str | None,
+            Field(
+                description="Only tasks completed at or after this ISO 8601 date or time. "
+                "only_open is then ignored."
+            ),
+        ] = None,
+        fields: Annotated[
+            StrList | None,
+            Field(description="Return only these keys. Notes named here are not cut."),
+        ] = None,
     ) -> list[dict[str, Any]]:
-        """List tasks across one, several, or all Nextcloud task lists.
+        """Find tasks in one, several or all task lists.
 
-        Args:
-            list_names: Optional list of task list display names to query;
-                None queries **every** task list on the account. That is one
-                request per list and returns every open task in the account
-                unless something narrows it - pass `list_names`, a due-date
-                bound, or `limit` unless you really want the lot.
-            only_open: If True (default), only return tasks that are not
-                completed - "not completed" here means STATUS is neither
-                COMPLETED nor CANCELLED (and no COMPLETED timestamp is set):
-                a task with status="cancelled" is excluded just like one with
-                status="completed", it is not treated as "still open". This is
-                the caldav library's own three-way "pending" query
-                (`Calendar.todos(include_completed=...)`), not something this
-                server layers on top.
-            due_before: Optional ISO 8601 date/datetime; only return tasks due at or
-                before this point. A date-only bound (e.g. "2026-07-20") includes
-                tasks due at any time on that day.
-            due_after: Optional ISO 8601 date/datetime; only return tasks due at or
-                after this point. A date-only bound includes tasks due from the start
-                of that day onward.
-            limit: Optional maximum number of results to return (must be > 0).
-            priority: Optional priority filter ("high", "medium", "low").
-            tag: Optional category/tag filter (exact match).
-            search_text: Optional substring filter over title (title) and notes
-                (notes). Both it and `tag` ignore case and Unicode spelling
-                ("STRASSE" matches "Straße").
-            without_reminder: If True, only return tasks with no reminders
-                (empty `reminders`).
-            without_visibility: If True, only return tasks with no visibility
-                set (`visibility` is None, i.e. no readable CLASS property).
-            without_tags: If True, only return tasks with no tags.
-            uid_regex: Optional regular expression; only return tasks whose
-                uid contains a match (`re.search`, case-sensitive - anchor
-                with ^...$ for a full match, e.g. "^[A-F0-9-]+$" for the
-                all-uppercase UUIDs iOS-created items carry). An invalid
-                pattern is an error. It matches the stored uid: for a
-                recurring task that is the series uid, never the synthetic
-                "<uid>#<occurrence>" of an expanded row.
-                These four filters exist for cleanup sweeps - items created
-                by hand on a phone are recognizable by uppercase UUIDs and
-                missing reminders/visibility/tags, and combining them
-                shortlists those in one call.
-            fields: Optional whitelist of result keys (see Returns for the
-                vocabulary); every other key is omitted from each task dict.
-                Unknown names error, an empty list means "no whitelist" (unlike
-                an empty `list_names`, which is an empty scope). Use this to
-                keep payloads small when you only need a few fields.
-            compact: If True, omit keys whose value is None, [] or "" plus the
-                rarely useful list_url (unless whitelisted via `fields`), and
-                truncate notes to 200 characters (marked with "… [truncated
-                ...]"; get_task returns the full text). Values are otherwise
-                unchanged - an absent key just means empty/None. Combines with
-                `fields` (whitelist first, then compaction).
-            list_name: Deprecated alias for `list_names` (takes a single list display name).
-                Pass `list_names` instead. Passing both `list_name` and `list_names`
-                is an error.
+        Sorted by due date, tasks without one last. With due_before or due_after, tasks without a
+        due date are left out.
 
-        An empty string is "no filter" for every filter that takes one -
-        priority, tag, search_text, uid_regex, due_before and due_after alike. (`limit`
-        still rejects 0: omit it rather than ask for zero results.) An empty
-        `list_names` list is an empty scope and returns nothing.
+        Repeating tasks: with due_before you get one row for each date the task is due (at most
+        100 per task). Such a row is read-only and has series_uid: pass that to other tools, not
+        uid. It stands for the whole series. To skip a single date, use add_exception_dates in
+        update_tasks. Without due_before, a repeating task is one row.
 
-        If `due_before` and/or `due_after` is given, tasks with no readable
-        due_date (due date) are excluded - they can't be judged "before"/"after"
-        anything. Results are sorted by due_date ascending (those tasks last),
-        then by title. `limit` is applied last, after merging across lists.
-
-        Recurring tasks (recurrence) and `due_before`: a recurring task is
-        stored once but is due many times, so when `due_before` is given it is
-        expanded into one row per occurrence due inside the window - that is the
-        only way "what is due next week" can include a weekly task started in
-        March. Without `due_before` there is no window to expand into and the
-        series is returned as the single row it is stored as, recurrence
-        intact. At most 100 occurrences per task are produced.
-
-        What an expanded row is, and is not: it is a read-only view of one date
-        in a series. `recurrence_id` names its occurrence, `recurrence` is
-        None, `series_uid` is the stored task's uid, and its own `uid` is a
-        synthetic "<series_uid>#<occurrence>" that update_task, complete_task,
-        delete_task and get_task all reject with an explanation. To act on the
-        series, pass `series_uid` - but note that update_task changes every
-        occurrence and complete_task ends the whole series (it does not roll it
-        forward). To make the series skip one date, add that date to its
-        exception_dates via update_task.
-
-        Returns:
-            A list of task dicts with keys: uid, title, start_date, due_date,
-            priority, progress_percent, status ("open"/"in-progress"/
-            "completed"/"cancelled" - see create_task/update_task's status
-            parameter to set it), visibility ("public"/"private"/
-            "confidential" or None - see create_task's visibility parameter),
-            location, url, tags, reminders
-            (list of reminder strings, each either a relative RFC 5545 duration
-            like "-PT30M" or an absolute ISO 8601 datetime like
-            "2026-08-07T09:00:00+00:00", exactly what create_task/update_task
-            accepts; alarms whose trigger this form cannot express are omitted,
-            and update_task leaves those untouched), notes,
-            parent_uid (None unless the task is a
-            subtask), recurrence (raw RRULE text, e.g. "FREQ=WEEKLY;BYDAY=MO",
-            or None if the task doesn't recur or is an expanded occurrence -
-            see create_task/update_task to set it), exception_dates (the
-            occurrences the series skips, [] if none), recurrence_id and
-            series_uid (both None unless the row is an expanded occurrence, see
-            above), list (the display name of the task list
-            containing the task), and list_url (the collection URL of the task
-            list, which tells same-named lists apart, though no tool accepts a
-            URL to act on them - an ambiguous name still must be renamed).
+        Returns one dict per task: uid, title, list, status, due_date, start_date, priority,
+        progress_percent, tags, reminders, notes, visibility, location, url, parent_uid,
+        recurrence, exception_dates, recurrence_id, series_uid, completed_date. A missing key
+        means empty. Notes are cut after 200 characters; get_task returns them in full.
         """
-        if list_name is not None and list_names is not None:
-            raise ToolError("list_name is the deprecated alias of list_names; pass only one")
-
-        target_list_names: list[str] | None
-        if list_name is not None:
-            target_list_names = [list_name]
-        elif isinstance(list_names, str):
-            target_list_names = [list_names]
-        else:
-            target_list_names = list_names
-
-        tasks: list[dict[str, Any]] = await _call(
+        rows = await _call(
             caldav_service.list_tasks,
-            list_names=target_list_names,
-            only_open=only_open,
-            due_before=due_before,
-            due_after=due_after,
+            list_names,
+            only_open,
+            due_before,
+            due_after,
+            limit,
             priority=priority,
             tag=tag,
             search_text=search_text,
-            without_reminder=without_reminder,
-            without_visibility=without_visibility,
-            without_tags=without_tags,
-            uid_regex=uid_regex,
-            limit=limit,
+            missing=missing,
+            completed_after=completed_after,
         )
-        return _slim_rows(
-            tasks,
-            fields=fields,
-            compact=compact,
-            valid_keys=_TASK_RESULT_KEYS,
-            text_key="notes",
-            detail_tool="get_task",
-            compact_drop=frozenset({"list_url"}),
-        )
+        return _TASK_ROWS.short(rows, fields)
 
     @tool(annotations=_READ_ONLY)
     async def get_task(list_name: str, task_uid: str) -> dict[str, Any]:
-        """Fetch a single task by UID, without listing the whole task list.
+        """Get one task with its full notes and its subtasks.
 
-        Args:
-            list_name: Display name of the task list containing the task.
-            task_uid: UID of the task to fetch.
-
-        Returns:
-            A task dict holding what one entry from list_tasks holds, minus its
-            "list" key (the list is `list_name`, which you passed): uid, title,
-            start_date, due_date, priority, progress_percent, status,
-            visibility, location, url, tags, reminders, notes,
-            parent_uid, recurrence.
+        Returns the same keys as list_tasks, plus subtasks: one {"uid", "title", "status"} each.
+        A missing key means empty.
         """
-        return await _call(caldav_service.get_task, list_name, task_uid)
+        return _without_empty(await _call(caldav_service.get_task, list_name, task_uid))
 
     @tool(annotations=_CREATE)
-    async def create_task(
-        list_name: str,
-        title: str,
-        start_date: str | None = None,
-        due_date: str | None = None,
-        priority: str | None = None,
-        progress_percent: int | None = None,
-        location: str | None = None,
-        url: str | None = None,
-        tags: list[str] | None = None,
-        reminders: list[str] | None = None,
-        notes: str | None = None,
-        visibility: str | None = None,
-        parent_task: str | None = None,
-        recurrence: str | None = None,
-        exception_dates: list[str] | None = None,
-        status: str | None = None,
-    ) -> dict[str, str]:
-        """Create a new task in a Nextcloud task list.
-
-        Args:
-            list_name: Display name of the target task list.
-            title: Task title (VTODO SUMMARY).
-            start_date: Optional ISO 8601 date/datetime -> DTSTART.
-            due_date: Optional ISO 8601 date/datetime -> DUE.
-            priority: Optional "high" / "medium" / "low" -> PRIORITY (1/5/9).
-            progress_percent: Optional 0-100 -> PERCENT-COMPLETE.
-            location: Optional location -> LOCATION.
-            url: Optional URL -> URL.
-            tags: Optional list of category strings -> CATEGORIES.
-            reminders: Optional list of reminders, each either a relative RFC 5545
-                duration (e.g. "-P1D", "-PT1H", relative to due_date, falling
-                back to start_date) or an absolute ISO 8601 datetime -> VALARM.
-                The leading "-" is what makes a relative reminder fire *before*
-                that date; a positive duration ("PT30M") is valid and means 30
-                minutes *after* it. Reading a task back normalizes equivalent
-                spellings of the same trigger to one form ("-P1W" reads back as
-                "-P7D", and "P0D"/"PT0S"/"-PT0M" - a reminder firing exactly at
-                that date - all read back as "-PT0M").
-            notes: Optional notes -> DESCRIPTION.
-            visibility: Optional "public" / "private" / "confidential" -> CLASS.
-            parent_task: Optional UID of an existing task to link this
-                task to as a subtask -> RELATED-TO (RELTYPE=PARENT).
-            recurrence: Optional recurrence rule as raw RFC 5545 RRULE text,
-                e.g. "FREQ=WEEKLY;BYDAY=MO" -> RRULE. Requires the task to
-                have a start_date or due_date (in this same call) to
-                recur from - a task with neither is rejected.
-            exception_dates: Optional ISO 8601 dates/datetimes of skipped
-                occurrences of a recurring task -> EXDATE. Each entry must be
-                the same value kind as the task's start_date (date-only for an
-                all-day task, a full datetime otherwise) and must name an
-                occurrence the recurrence actually produces; an entry that
-                would cancel nothing is rejected rather than stored.
-            status: Optional "open" / "in-progress" / "completed" / "cancelled" ->
-                STATUS, for creating a task that is not simply open - importing
-                an already-finished task, say, which otherwise took a
-                create_task plus a complete_task. Omitted (the default) creates
-                an open task. "completed" behaves like complete_task (also sets
-                PERCENT-COMPLETE=100 and a COMPLETED timestamp of *now*, since
-                the real completion time is not recorded anywhere to recover);
-                "in-progress" and "cancelled" only set STATUS. An explicit
-                progress_percent in the same call wins over the percentage
-                status would otherwise derive.
-
-        Date/time semantics for start_date and due_date: a value that is
-        exactly "YYYY-MM-DD" (e.g. "2026-07-20") creates an all-day entry
-        (iCalendar VALUE=DATE). Any other ISO 8601 value is stored as a
-        datetime; a *naive* datetime (no UTC offset, e.g.
-        "2026-07-20T14:00:00") is interpreted in the server's default timezone
-        (`MCP_DEFAULT_TIMEZONE`, default Europe/Berlin). A datetime may instead
-        be followed by a space and an IANA timezone name, e.g.
-        "2026-07-20T14:00:00 Europe/Berlin" - the correct offset (standard or
-        daylight time) is then resolved for that specific date, so callers
-        don't need to work out themselves whether e.g. CET or CEST applies.
-        Combining a numeric offset with a timezone name is rejected.
-
-        Returns:
-            {"uid": the new task's UID}.
-        """
-        fields = mapping.TaskFields(
-            title=title,
-            start_date=start_date,
-            due_date=due_date,
-            priority=priority,
-            progress_percent=progress_percent,
-            location=location,
-            url=url,
-            tags=tags,
-            reminders=reminders,
-            notes=notes,
-            visibility=visibility,
-            parent_task=parent_task,
-            recurrence=recurrence,
-            exception_dates=exception_dates,
-            status=status,
-        )
-        new_uid = await _call(caldav_service.create_task, list_name, fields)
-        return {"uid": new_uid}
-
-    @tool(annotations=_MODIFY)
-    async def update_task(
-        list_name: str,
-        task_uid: str,
-        title: str | None = None,
-        start_date: str | None = None,
-        due_date: str | None = None,
-        priority: str | None = None,
-        progress_percent: int | None = None,
-        location: str | None = None,
-        url: str | None = None,
-        tags: list[str] | None = None,
-        reminders: list[str] | None = None,
-        notes: str | None = None,
-        visibility: str | None = None,
-        parent_task: str | None = None,
-        recurrence: str | None = None,
-        exception_dates: list[str] | None = None,
-        status: str | None = None,
-        clear_fields: list[str] | None = None,
-    ) -> dict[str, str]:
-        """Update an existing task. Only fields that are explicitly given are changed.
-
-        Args:
-            list_name: Display name of the task list containing the task.
-            task_uid: UID of the task to update.
-            (all other args): Same meaning and mapping as in create_task; a field
-                left as None is left unchanged on the existing task. Date/time
-                semantics also match create_task: a "YYYY-MM-DD" value creates an
-                all-day entry, and naive datetimes are interpreted in the
-                server's default timezone (`MCP_DEFAULT_TIMEZONE`, default Europe/Berlin).
-                recurrence's anchor requirement (start_date or due_date)
-                is checked against the task's final state, so setting only
-                recurrence succeeds as long as the task already has a
-                start_date or due_date from before this call.
-            status: Optional "open" / "in-progress" / "completed" / "cancelled" ->
-                STATUS. "completed" behaves like complete_task (also sets
-                PERCENT-COMPLETE=100 and the COMPLETED timestamp); "open" is
-                the reopen path for a task completed by mistake (removes
-                COMPLETED and resets PERCENT-COMPLETE to 0); "in-progress" and
-                "cancelled" only set STATUS. If this call also passes
-                progress_percent, that explicit value wins over whatever
-                percentage status would otherwise derive. An unknown value is
-                a speaking error naming the accepted labels; nothing is
-                written to the task in that case. Not accepted in
-                clear_fields - set status="open" to reopen a task instead.
-            clear_fields: Optional list of field names to clear (remove the
-                property from the task entirely) instead of changing them.
-                Accepted values: "start_date", "due_date", "priority",
-                "progress_percent", "location", "url", "tags", "reminders",
-                "notes", "visibility", "parent_task",
-                "recurrence", "exception_dates". Clearing "recurrence" also
-                drops the task's exception_dates (EXDATE) and any RDATE, which
-                cancel and add nothing once the series is gone. "title" cannot
-                be cleared. Naming an unknown
-                field, or naming a field here that is *also* given a new
-                value in the same call, is an error.
-
-        Returns:
-            {"uid": task_uid} on success.
-        """
-        fields = mapping.TaskFields(
-            title=title,
-            start_date=start_date,
-            due_date=due_date,
-            priority=priority,
-            progress_percent=progress_percent,
-            location=location,
-            url=url,
-            tags=tags,
-            reminders=reminders,
-            notes=notes,
-            visibility=visibility,
-            parent_task=parent_task,
-            recurrence=recurrence,
-            exception_dates=exception_dates,
-            status=status,
-            clear=tuple(clear_fields) if clear_fields else (),
-        )
-        await _call(caldav_service.update_task, list_name, task_uid, fields)
-        return {"uid": task_uid}
-
-    @tool(annotations=_MODIFY)
-    async def complete_task(list_name: str, task_uid: str) -> dict[str, str]:
-        """Mark a task as completed (sets STATUS, PERCENT-COMPLETE and COMPLETED timestamp).
-
-        Warning: for a recurring task, completing it (unlike in the Nextcloud
-        UI) does not automatically roll the series forward to the next
-        occurrence; instead, it hard-ends the series by marking the entire
-        recurring task as done. To advance a series instead, use
-        `update_task` on its `due_date`.
-
-        A task completed by mistake can be reopened afterwards with
-        update_task's status="open" (removes COMPLETED, resets
-        PERCENT-COMPLETE to 0) - there is no separate "uncomplete" tool.
-
-        Args:
-            list_name: Display name of the task list containing the task.
-            task_uid: UID of the task to complete.
-
-        Returns:
-            {"uid": task_uid} on success.
-        """
-        await _call(caldav_service.complete_task, list_name, task_uid)
-        return {"uid": task_uid}
-
-    @tool(annotations=_MODIFY)
-    async def delete_task(list_name: str, task_uid: str) -> dict[str, str]:
-        """Permanently delete a task.
-
-        Args:
-            list_name: Display name of the task list containing the task.
-            task_uid: UID of the task to delete.
-
-        Returns:
-            {"uid": task_uid} on success.
-        """
-        await _call(caldav_service.delete_task, list_name, task_uid)
-        return {"uid": task_uid}
-
-    @tool(annotations=_MODIFY)
-    async def move_task(
-        list_name: str,
-        task_uid: str,
-        target_list: str,
-        parent_task: str | None = None,
-        clear_fields: list[str] | None = None,
+    async def create_tasks(
+        list_name: Annotated[str, Field(description="Task list to add them to.")],
+        tasks: NewTasks,
     ) -> dict[str, Any]:
-        """Move a task to a different task list, optionally re-parenting it too.
+        """Create one or more tasks in one list.
 
-        Nextcloud Tasks resolves the subtask hierarchy (RELATED-TO) only
-        *within* one list. Moving just one half of a parent/child pair leaves
-        the link in place as a property, but pointing nowhere in its own list
-        - without raising an error anywhere. For the moved task itself,
-        `parent_task` and `clear_fields` take care of that in the same call;
-        whatever still points nowhere afterwards is reported in
-        `orphaned_subtask_links` (see Returns).
+        Dates: "2027-01-04" is all day. "2027-01-04T17:00" is a time in the server's timezone. For
+        another one, add an offset or a name: "2027-01-04T17:00 America/New_York".
 
-        Args:
-            list_name: Display name of the source task list.
-            task_uid: UID of the task to move.
-            target_list: Display name of the target task list.
-            parent_task: Optional UID of the new parent task, set in the target list
-                after the move succeeds - this saves a second update_task call, since
-                changing the list almost always changes the hierarchy too. As with
-                update_task, this replaces the existing link (RELATED-TO); it does
-                not add to it.
-            clear_fields: Optional ["parent_task"], to detach the task from its
-                hierarchy instead - the usual case when the parent task stays
-                behind in the source list. No other field names are allowed here
-                (use update_task for that), and setting and clearing the same
-                field in the same call is not allowed either.
+        If one task fails, the others are still created.
 
-        Returns:
-            {"uid": ..., "from": source list, "to": target list,
-            "method": "MOVE" | "copied" | "already_there"}; additionally
-            "hierarchy": "set" | "cleared" if the parent task was also changed.
-            If only the hierarchy change fails, the error explicitly states
-            that the move itself succeeded.
-            Always included is "orphaned_subtask_links": the subtask links
-            that point nowhere after this call - one entry per link, as
-            {"uid", "title", "list", "missing_parent_uid"}, where "uid"/"list"
-            name the task carrying the link and "missing_parent_uid" the
-            parent task that is not (or no longer) in that list. The final
-            state is what gets checked, i.e. after any hierarchy change made
-            in the same call; what typically remains are the subtasks left
-            behind in the source list (no parameter of this tool reaches
-            those - use update_task per subtask). [] means "no orphaned
-            links", None means "could not be checked after the move" - the
-            move itself succeeded in both cases.
+        Returns {"tasks", "failed"}: the new tasks as in list_tasks, and {"title", "error"} for
+        each that failed.
         """
-
-        res: dict[str, Any] = await _call(
-            caldav_service.move_task,
-            list_name,
-            task_uid,
-            target_list,
-            parent_task,
-            tuple(clear_fields) if clear_fields else (),
-        )
-        return res
+        items = [mapping.TaskFields(**_given(task)) for task in tasks]
+        return _TASK_ROWS.answer(await _call(caldav_service.create_tasks, list_name, items))
 
     @tool(annotations=_MODIFY)
     async def update_tasks(
-        list_name: str,
-        task_uids: list[str],
+        list_name: TaskList,
+        task_uids: TaskUids,
         title: str | None = None,
-        start_date: str | None = None,
         due_date: str | None = None,
-        priority: str | None = None,
-        progress_percent: int | None = None,
+        start_date: str | None = None,
+        priority: Priority = None,
+        notes: NewNotes = None,
+        tags: NewTags = None,
+        add_tags: StrList | None = None,
+        remove_tags: StrList | None = None,
+        reminders: NewReminders = None,
+        recurrence: NewRecurrence = None,
+        exception_dates: ExceptionDates = None,
+        add_exception_dates: AddExceptionDates = None,
+        remove_exception_dates: RemoveExceptionDates = None,
+        parent_task: NewParentTask = None,
+        status: Annotated[
+            str | None,
+            Field(
+                description='"open" (also reopens a completed task), "in-progress" or '
+                '"cancelled". To complete tasks, use complete_tasks.'
+            ),
+        ] = None,
+        progress_percent: Annotated[int | None, Field(description="0 to 100.")] = None,
+        visibility: Visibility = None,
         location: str | None = None,
         url: str | None = None,
-        tags: list[str] | None = None,
-        reminders: list[str] | None = None,
-        notes: str | None = None,
-        visibility: str | None = None,
-        parent_task: str | None = None,
-        recurrence: str | None = None,
-        exception_dates: list[str] | None = None,
-        status: str | None = None,
-        clear_fields: list[str] | None = None,
+        clear_fields: Annotated[
+            StrList | None,
+            Field(
+                description="Names of inputs to empty, such as due_date or notes. Not title or "
+                "status."
+            ),
+        ] = None,
     ) -> dict[str, Any]:
-        """Update multiple tasks in a list with the same field patch.
+        """Change one or more tasks of one list. All of them get the same values.
 
-        The patch is validated up front before any writes take place. If the patch
-        is invalid or empty, the call fails immediately and no tasks are changed.
+        Only the values you give are changed, and empty ones are ignored. To remove a value, name
+        it in clear_fields.
 
-        Use this rather than a loop of `update_task` calls whenever the same
-        change applies to several tasks - retagging, rescheduling a due date,
-        marking a set done via status="completed". A single failure (unknown UID,
-        a conflicting edit, a patch that doesn't fit one task) is reported
-        against that UID instead of stopping the rest, and a request that fails
-        transiently is retried before it is reported at all.
+        Dates and reminders work as in create_tasks. Changing a repeating task changes all its
+        dates.
 
-        Args:
-            list_name: Display name of the task list containing the tasks.
-            task_uids: List of task UIDs to update. Max 200 UIDs per call.
-                Empty list is rejected. Duplicate UIDs are deduplicated while
-                preserving order. An occurrence UID ("<series_uid>#<date>") is
-                rejected for its own entry only, like in update_task.
-            (all other args): Same meaning and mapping as in update_task; fields left
-                as None are left unchanged. To clear fields, pass their names in
-                clear_fields.
+        If one task fails, the others are still changed.
 
-        Returns:
-            Dict containing list_name, succeeded count, failed count,
-            and results list with per-UID statuses.
+        Returns {"tasks", "failed"}: the changed tasks as in list_tasks, and {"uid", "error"} for
+        each that failed.
         """
-        fields = mapping.TaskFields(
-            title=title,
-            start_date=start_date,
-            due_date=due_date,
-            priority=priority,
-            progress_percent=progress_percent,
-            location=location,
-            url=url,
-            tags=tags,
-            reminders=reminders,
-            notes=notes,
-            visibility=visibility,
-            parent_task=parent_task,
-            recurrence=recurrence,
-            exception_dates=exception_dates,
-            status=status,
-            clear=tuple(clear_fields) if clear_fields else (),
+        values = _given(
+            {
+                "title": title,
+                "due_date": due_date,
+                "start_date": start_date,
+                "priority": priority,
+                "notes": notes,
+                "tags": tags,
+                "add_tags": add_tags,
+                "remove_tags": remove_tags,
+                "reminders": reminders,
+                "recurrence": recurrence,
+                "exception_dates": exception_dates,
+                "add_exception_dates": add_exception_dates,
+                "remove_exception_dates": remove_exception_dates,
+                "parent_task": parent_task,
+                "status": status,
+                "progress_percent": progress_percent,
+                "visibility": visibility,
+                "location": location,
+                "url": url,
+            }
         )
-        res: dict[str, Any] = await _call(caldav_service.update_tasks, list_name, task_uids, fields)
-        return res
+        fields = mapping.TaskFields(**values, clear=tuple(clear_fields or ()))
+        return _TASK_ROWS.answer(
+            await _call(caldav_service.update_tasks, list_name, task_uids, fields)
+        )
+
+    # Not idempotent: completing a repeating task twice completes two of its dates.
+    @tool(annotations=_CREATE)
+    async def complete_tasks(list_name: TaskList, task_uids: TaskUids) -> dict[str, Any]:
+        """Mark one or more tasks of one list as done, including their open subtasks.
+
+        A repeating task is done for its current date and moves on to the next one. To end it for
+        good, clear recurrence with update_tasks first.
+
+        If one task fails, the others are still completed.
+
+        Returns {"tasks", "failed"}: the completed tasks as in list_tasks, and {"uid", "error"}
+        for each that failed.
+        """
+        return _TASK_ROWS.answer(await _call(caldav_service.complete_tasks, list_name, task_uids))
 
     @tool(annotations=_MODIFY)
-    async def delete_tasks(list_name: str, task_uids: list[str]) -> dict[str, Any]:
-        """Permanently delete multiple tasks from a task list.
+    async def move_tasks(
+        list_name: Annotated[str, Field(description="Task list the tasks are in now.")],
+        task_uids: TaskUids,
+        target_list: Annotated[str, Field(description="Task list to move them to.")],
+        parent_task: Annotated[
+            str | None,
+            Field(description="uid of a task in the new list. Makes these its subtasks."),
+        ] = None,
+        with_subtasks: Annotated[bool, Field(description="Also move their subtasks.")] = False,
+    ) -> dict[str, Any]:
+        """Move one or more tasks of one list to another list.
 
-        WARNING: this is irreversible from this server's point of view, and a
-        batch multiplies the damage a wrong UID list does. Confirm the list
-        with the user before calling this.
+        If one of them has subtasks that are not in task_uids, nothing is moved and the error
+        names them. Set with_subtasks to move them too. A task whose parent stays in the old list
+        becomes a top-level task. Set parent_task to put the tasks under a task in the new list.
 
-        A UID that does not exist is reported as a failed entry; the other
-        tasks are still deleted.
+        If one task fails, the others are still moved. Calling this again with the same tasks is
+        safe.
 
-        Args:
-            list_name: Display name of the task list containing the tasks.
-            task_uids: List of task UIDs to delete. Max 200 UIDs per call.
-                Empty list is rejected. Duplicate UIDs are deduplicated while
-                preserving order.
-
-        Returns:
-            Dict containing list_name, succeeded count, failed count,
-            and results list with per-UID statuses.
+        Returns {"tasks", "failed"}: the moved tasks as in list_tasks, and {"uid", "error"} for
+        each that failed.
         """
-        res: dict[str, Any] = await _call(caldav_service.delete_tasks, list_name, task_uids)
-        return res
+        return _TASK_ROWS.answer(
+            await _call(
+                caldav_service.move_tasks,
+                list_name,
+                task_uids,
+                target_list,
+                parent_task=parent_task or None,
+                with_subtasks=with_subtasks,
+            )
+        )
 
     @tool(annotations=_MODIFY)
-    async def move_tasks(list_name: str, task_uids: list[str], target_list: str) -> dict[str, Any]:
-        """Move several tasks to a different task list.
+    async def delete_tasks(
+        list_name: TaskList,
+        task_uids: TaskUids,
+        with_subtasks: Annotated[bool, Field(description="Also delete their subtasks.")] = False,
+    ) -> dict[str, Any]:
+        """Delete one or more tasks of one list. Confirm the tasks with the user first.
 
-        The tool for reorganizing a list: both lists are resolved once, then
-        each task is moved exactly as `move_task` does it (CalDAV MOVE, else
-        copy-and-delete). A failure on one task becomes an entry in `results`
-        and the rest are still moved - which is the whole point of the batch
-        over thirteen individual calls.
+        They go to Nextcloud's trash, and restore_from_trash brings them back. If the server has
+        its trash turned off, they are gone for good.
 
-        If the server does not answer at all (502/503/504), the move is
-        retried rather than reported as an error. The call is safe to repeat
-        with the same UIDs: a task already in the target list is reported as
-        "already_there".
+        If one of them has subtasks that are not in task_uids, nothing is deleted and the error
+        names them. Set with_subtasks to delete them too.
 
-        Args:
-            list_name: Display name of the source task list.
-            task_uids: UIDs of the tasks to move. At most 200 per call; an
-                empty list is rejected, and duplicates are removed while
-                preserving order.
-            target_list: Display name of the target task list.
+        A repeating task is deleted with all its dates. To skip one date, use add_exception_dates
+        in update_tasks.
 
-        Returns:
-            {"list_name", "succeeded", "failed", "results"}, where each entry
-            is {"uid", "status": "ok"|"error"}, plus for "ok"
-            {"from", "to", "method": "MOVE" | "copied" | "already_there"},
-            and for "error" {"error": reason}.
+        If one task fails, the others are still deleted.
+
+        Returns {"tasks", "failed"}: the deleted tasks as in list_tasks, and {"uid", "error"} for
+        each that failed.
         """
-        res: dict[str, Any] = await _call(
-            caldav_service.move_tasks, list_name, task_uids, target_list
+        return _TASK_ROWS.answer(
+            await _call(caldav_service.delete_tasks, list_name, task_uids, with_subtasks)
         )
-        return res
 
     @tool(annotations=_READ_ONLY)
     async def list_calendars() -> list[dict[str, Any]]:
-        """List all Nextcloud event calendars (VEVENT); task-only lists are excluded.
+        """List all event calendars. Task lists are in list_task_lists.
 
-        Returns:
-            A list of {"name": display name, "url": internal CalDAV URL/ID,
-            "color": "#RRGGBB" color or None, "components": supported
-            component names (e.g. ["VEVENT"]), "read_only": true if events in
-            it cannot be changed (null if unknown)} dicts.
+        Returns one {"name", "color", "read_only"} per calendar. read_only is true if its events
+        cannot be changed, null if unknown.
         """
         return await _call(caldav_service.list_calendars)
 
     @tool(annotations=_CREATE)
-    async def create_calendar(display_name: str, color: str | None = None) -> dict[str, Any]:
-        """Create a new Nextcloud event calendar (a CalDAV collection supporting VEVENT).
+    async def create_calendar(name: str, color: Color = None) -> dict[str, Any]:
+        """Create an event calendar.
 
-        Args:
-            display_name: Display name for the new calendar. A URL-safe
-                collection id is generated from it automatically; a collision
-                with an existing calendar (by display name or generated id)
-                fails instead of silently reusing the existing one.
-            color: Optional calendar color as "#RRGGBB" (or "#RRGGBBAA").
+        Fails if a calendar with this name already exists, ignoring case.
 
-        Returns:
-            {"name", "url", "color"} for the new calendar.
+        Returns {"name", "color"}.
         """
-        return await _call(caldav_service.create_calendar, display_name, color)
-
-    @tool(annotations=_MODIFY)
-    async def delete_calendar(calendar_name: str) -> dict[str, str]:
-        """Permanently delete an event calendar and every event inside it.
-
-        WARNING: this is irreversible from this server's point of view -
-        deleting the calendar deletes all of its events along with it.
-        Confirm with the user before calling this.
-
-        Args:
-            calendar_name: Display name of the calendar to delete.
-
-        Returns:
-            {"calendar_name": calendar_name} on success.
-        """
-        await _call(caldav_service.delete_calendar, calendar_name)
-        return {"calendar_name": calendar_name}
+        return await _call(caldav_service.create_calendar, name, color or None)
 
     @tool(annotations=_MODIFY)
     async def update_calendar(
-        calendar_name: str,
-        new_display_name: str | None = None,
-        color: str | None = None,
+        calendar_name: str, new_name: str | None = None, color: Color = None
     ) -> dict[str, Any]:
-        """Rename an event calendar and/or change its color. The URL/id stays stable.
+        """Rename an event calendar, change its color, or both.
 
-        Args:
-            calendar_name: Current display name of the calendar.
-            new_display_name: Optional new display name; fails if another
-                event calendar already has this exact name.
-            color: Optional new color as "#RRGGBB" (or "#RRGGBBAA").
+        Fails if another calendar already has the new name, ignoring case.
 
-        At least one of new_display_name / color must be given.
-
-        Returns:
-            {"name", "url", "color"} for the updated calendar.
+        Returns {"name", "color"}. A missing color means it was not changed.
         """
-        return await _call(caldav_service.update_calendar, calendar_name, new_display_name, color)
+        return await _call(
+            caldav_service.update_calendar, calendar_name, new_name or None, color or None
+        )
+
+    @tool(annotations=_MODIFY)
+    async def delete_calendar(
+        calendar_name: str,
+        with_events: Annotated[bool, Field(description="Also delete the events in it.")] = False,
+    ) -> dict[str, Any]:
+        """Delete an event calendar. Confirm with the user first.
+
+        If it contains events, nothing is deleted and the error says how many. Set with_events to
+        delete them too.
+
+        The calendar goes to Nextcloud's trash, and restore_from_trash brings it back with its
+        events. If the server has its trash turned off, it is gone for good. A calendar that
+        someone shared with you is only removed from your account.
+
+        Returns {"name", "events"}: the calendar and how many events it had.
+        """
+        return await _call(caldav_service.delete_calendar, calendar_name, with_events)
 
     @tool(annotations=_READ_ONLY)
     async def list_events(
-        calendar_names: list[str] | None = None,
-        start: str | None = None,
-        end: str | None = None,
-        search_text: str | None = None,
-        tag: str | None = None,
-        limit: int | None = None,
-        expand_recurrences: bool = False,
-        without_reminder: bool = False,
-        without_visibility: bool = False,
-        without_tags: bool = False,
-        uid_regex: str | None = None,
-        fields: list[str] | None = None,
-        compact: bool = False,
+        calendar_names: Annotated[
+            StrList | None,
+            Field(description="Calendars to search. Leave out for all calendars."),
+        ] = None,
+        start: Annotated[
+            str | None,
+            Field(description="Only events that end after this ISO 8601 date or time."),
+        ] = None,
+        end: Annotated[
+            str | None,
+            Field(
+                description="Only events that start before this ISO 8601 date or time. A date "
+                "includes the whole day."
+            ),
+        ] = None,
+        limit: Annotated[int | None, Field(description="Return at most this many events.")] = None,
+        tag: Annotated[
+            str | None, Field(description="Has exactly this tag, ignoring case.")
+        ] = None,
+        search_text: Annotated[
+            str | None,
+            Field(description="Text in the title, description or location, ignoring case."),
+        ] = None,
+        linked_task: Annotated[
+            str | None, Field(description="uid of a task. Only events linked to it.")
+        ] = None,
+        missing: Missing = None,
+        fields: Annotated[
+            StrList | None,
+            Field(description="Return only these keys. A description named here is not cut."),
+        ] = None,
     ) -> list[dict[str, Any]]:
-        """List calendar events, across one, several, or all event calendars.
+        """Find events in one, several or all calendars.
 
-        Args:
-            calendar_names: Optional list of calendar display names to query;
-                None queries every event calendar on the account.
-            start: Optional ISO 8601 date/datetime lower bound. Recurring events
-                with an occurrence inside the window are included. A date-only
-                value means the start of that day.
-            end: Optional ISO 8601 date/datetime upper bound. A date-only
-                value includes that entire day.
-            search_text: Optional case-insensitive substring filter over title,
-                description and location.
-            tag: Optional category/tag filter (exact, case-insensitive match).
-            limit: Optional maximum number of results (must be > 0).
-            expand_recurrences: If True, expand recurring events into
-                their individual occurrences within [start, end] (both bounds
-                required); each occurrence carries recurrence_id.
-            without_reminder: If True, only return events with no reminders
-                (empty `reminders`).
-            without_visibility: If True, only return events with no visibility
-                set (`visibility` is None, i.e. no readable CLASS property).
-            without_tags: If True, only return events with no tags.
-            uid_regex: Optional regular expression; only return events whose
-                uid contains a match (`re.search`, case-sensitive - anchor
-                with ^...$ for a full match, e.g. "^[A-F0-9-]+$" for the
-                all-uppercase UUIDs iOS-created events carry). An invalid
-                pattern is an error, an empty string is no filter.
-                These four filters exist for cleanup sweeps - events created
-                by hand on a phone are recognizable by uppercase UUIDs and
-                missing reminders/visibility/tags, and combining them
-                shortlists those in one call. They narrow an already-queried
-                window rather than widening it: with neither `calendar_names`
-                nor a bound, the default window below still applies, so a
-                sweep over older events needs `start`/`end` (or a calendar name)
-                as well.
-            fields: Optional whitelist of result keys (see Returns for the
-                vocabulary); every other key is omitted from each event dict.
-                Unknown names error, an empty list means "no whitelist". Use
-                this to keep payloads small when you only need a few fields.
-            compact: If True, omit keys whose value is None, [] or "" (e.g.
-                attendees, organizer, recurrence on most events) and
-                truncate description to 200 characters (marked with
-                "… [truncated ...]"; get_event returns the full text). Values
-                are otherwise unchanged - an absent key just means empty/None.
-                Combines with `fields` (whitelist first, then compaction).
+        Sorted by start. Without calendar_names, start, end and linked_task, only events from 90
+        days ago to 90 days from now are searched.
 
-        Called with neither `calendar_names` nor a time bound, this would scan
-        every event in the account; instead a default window of today ±90 days
-        (in the server's default timezone) is applied. Pass `start` and/or `end`
-        explicitly - or name a calendar - to query outside that window. Naming
-        a calendar is a scoping decision, so it turns the default window off
-        rather than narrowing it: `calendar_names` plus
-        `expand_recurrences=True` and no bounds still fails with
-        "requires both start and end", the same as before this default existed.
+        Repeating events: with start and end you get one row for each date, with recurrence_id.
+        Its uid stands for the whole series. To skip a single date, use add_exception_dates in
+        update_events. Without start or end, a repeating event is one row.
 
-        Naive datetimes (no UTC offset) are interpreted in the server's default
-        timezone (`MCP_DEFAULT_TIMEZONE`, default Europe/Berlin), like everywhere else
-        in this server.
-
-        Returns:
-            Event dicts sorted by start, each with keys: uid, title, start,
-            end (all-day: inclusive last day), all_day, location, description,
-            tags, reminders (list of reminder strings, each either a relative
-            RFC 5545 duration like "-PT30M" or an absolute ISO 8601 datetime
-            like "2026-08-07T09:00:00+00:00", exactly what create_event/update_event
-            accepts; alarms whose trigger this form cannot express - an
-            end-anchored one, say - are omitted, and update_event leaves those
-            untouched), status ("confirmed"/"tentative"/"cancelled" or None),
-            visibility, recurrence (raw RRULE text or None), exception_dates
-            (list of EXDATE strings, or if >10 entries, a summary dict
-            {"count", "first", "note"}; call get_event for full list),
-            url, linked_tasks (RELATED-TO links; each entry's
-            "relation" uses the same values as link_task_to_event's
-            relation parameter - "time_block"/"prerequisite" - plus
-            "sibling" or a raw lowercased RELTYPE for links written by
-            other CalDAV clients), recurrence_id, calendar (the calendar's
-            display name), organizer ({"email", "name"} or None), attendees
-            (list of {"email", "name", "status", "role", "rsvp"}; "status" is
-            "pending"/"accepted"/"cancelled"/"tentative"/"delegated").
+        Returns one dict per event: uid, title, calendar, start, end, all_day, location,
+        description, tags, reminders, status, visibility, recurrence, exception_dates,
+        recurrence_id, url, linked_tasks, organizer, attendees. A missing key means empty. The end
+        of an all-day event is its last day. Descriptions are cut after 200 characters; get_event
+        returns them in full.
         """
-        if calendar_names is None and not start and not end:
+        expand = bool(start and end)
+        if calendar_names is None and not (start or end or linked_task):
             today = datetime.now(mapping.get_default_timezone()).date()
             start = (today - timedelta(days=_DEFAULT_EVENT_WINDOW_DAYS)).isoformat()
             end = (today + timedelta(days=_DEFAULT_EVENT_WINDOW_DAYS)).isoformat()
-        events: list[dict[str, Any]] = await _call(
+        rows = await _call(
             caldav_service.list_events,
             calendar_names=calendar_names,
             start=start,
@@ -1157,514 +808,171 @@ def build_server(
             search_text=search_text,
             tag=tag,
             limit=limit,
-            expand=expand_recurrences,
-            without_reminder=without_reminder,
-            without_visibility=without_visibility,
-            without_tags=without_tags,
-            uid_regex=uid_regex,
+            expand=expand,
+            missing=missing,
+            linked_task=linked_task,
         )
-        processed_events: list[dict[str, Any]] = []
-        for event in events:
-            exdates = event.get("exception_dates")
-            if isinstance(exdates, list) and len(exdates) > _EXDATE_COMPACT_THRESHOLD:
-                event = dict(event)
-                event["exception_dates"] = {
-                    "count": len(exdates),
-                    "first": exdates[:5],
-                    "note": "truncated - get the full list via get_event",
-                }
-            processed_events.append(event)
-        return _slim_rows(
-            processed_events,
-            fields=fields,
-            compact=compact,
-            valid_keys=_EVENT_RESULT_KEYS,
-            text_key="description",
-            detail_tool="get_event",
-        )
+        return _EVENT_ROWS.short(rows, fields)
 
     @tool(annotations=_READ_ONLY)
     async def get_event(calendar_name: str, event_uid: str) -> dict[str, Any]:
-        """Fetch a single event by UID.
+        """Get one event with its full description.
 
-        Args:
-            calendar_name: Display name of the calendar containing the event.
-            event_uid: UID of the event to fetch.
-
-        Returns:
-            An event dict with the same shape as one entry from list_events.
+        Returns the same keys as list_events. A missing key means empty.
         """
-        return await _call(caldav_service.get_event, calendar_name, event_uid)
+        return _without_empty(await _call(caldav_service.get_event, calendar_name, event_uid))
 
     @tool(annotations=_CREATE)
-    async def create_event(
-        calendar_name: str,
-        title: str,
-        start: str,
-        end: str | None = None,
-        location: str | None = None,
-        description: str | None = None,
-        tags: list[str] | None = None,
-        status: str | None = None,
-        visibility: str | None = None,
-        recurrence: str | None = None,
-        exception_dates: list[str] | None = None,
-        reminders: list[str] | None = None,
-        url: str | None = None,
-        linked_task: str | None = None,
-        attendees: list[dict[str, Any]] | None = None,
+    async def create_events(
+        calendar_name: Annotated[str, Field(description="Calendar to add them to.")],
+        events: NewEvents,
     ) -> dict[str, Any]:
-        """Create a new calendar event.
+        """Create one or more events in one calendar.
 
-        Args:
-            calendar_name: Display name of the target event calendar.
-            title: Event title (VEVENT SUMMARY).
-            start: ISO 8601 start -> DTSTART. Exactly "YYYY-MM-DD" creates an
-                all-day event; naive datetimes are interpreted in the server's default
-                timezone (`MCP_DEFAULT_TIMEZONE`, default Europe/Berlin). A
-                datetime may instead be followed by a space and an IANA
-                timezone name (e.g. "2026-07-20T14:00:00 Europe/Berlin") to
-                have the correct standard/daylight offset resolved for that
-                date automatically; combining a numeric offset with a
-                timezone name is rejected.
-            end: Optional ISO 8601 end -> DTEND. For all-day events this is
-                the last day INCLUSIVE (e.g. start="2026-07-20",
-                end="2026-07-21" spans two days). start and end must both be
-                dates or both be datetimes.
-            location: Optional location -> LOCATION.
-            description: Optional description -> DESCRIPTION.
-            tags: Optional list of category strings -> CATEGORIES.
-            status: Optional "confirmed" / "tentative" / "cancelled" -> STATUS.
-            visibility: Optional "public" / "private" / "confidential" -> CLASS.
-            recurrence: Optional recurrence rule as raw RFC 5545 RRULE text,
-                e.g. "FREQ=WEEKLY;BYDAY=MO" -> RRULE.
-            exception_dates: Optional ISO 8601 dates/datetimes of skipped
-                occurrences of a recurring event -> EXDATE.
-            reminders: Optional reminders, each either a relative RFC 5545
-                duration before the start (e.g. "-PT30M", "-P1D") or an
-                absolute ISO 8601 datetime -> VALARM. The leading "-" is what
-                makes a relative reminder fire *before* the start; a positive
-                duration ("PT30M") is valid and means 30 minutes *after* it.
-            url: Optional URL -> URL.
-            linked_task: Optional UID of an existing task this event
-                reserves time for -> RELATED-TO;RELTYPE=PARENT on the event
-                (the "time_block" semantics of link_task_to_event; reading the
-                event back via list_events/get_event surfaces this as a
-                linked_tasks entry with relation "time_block").
-            attendees: Optional list of attendees -> ATTENDEE. Each entry:
-                {"email": required, "name": optional, "role": optional
-                "chair"/"required"/"optional"/"non-participant" (default
-                "required"), "rsvp": optional bool (default True)}. The
-                first time attendees are added to an event with none yet,
-                ORGANIZER is set to your own account's address automatically.
-                IMPORTANT: Nextcloud's CalDAV server does server-side
-                scheduling - saving an event with ORGANIZER+ATTENDEE sends
-                iMIP invitation mails automatically; this tool does not send
-                any mail itself.
+        Dates: "2027-01-04" is all day, and end is then the last day. "2027-01-04T17:00" is a time
+        in the server's timezone. For another one, add an offset or a name:
+        "2027-01-04T17:00 America/New_York".
 
-        Returns:
-            The created event dict, same shape as get_event's return
-            value (see get_event's docstring for the full key list).
+        If one event fails, the others are still created.
+
+        Returns {"events", "failed"}: the new events as in list_events, and {"title", "error"} for
+        each that failed.
         """
-        fields = event_mapping.EventFields(
-            title=title,
-            start=start,
-            end=end,
-            location=location,
-            description=description,
-            tags=tags,
-            status=status,
-            visibility=visibility,
-            recurrence=recurrence,
-            exception_dates=exception_dates,
-            reminders=reminders,
-            url=url,
-            linked_task=linked_task,
-            attendees=attendees,
-        )
-        new_uid = await _call(caldav_service.create_event, calendar_name, fields)
-        event: dict[str, Any] = await _call(caldav_service.get_event, calendar_name, new_uid)
-        return event
-
-    @tool(annotations=_CREATE)
-    async def create_birthday(
-        name: str,
-        date: str,
-        year: int | None = None,
-        calendar: str | None = None,
-    ) -> dict[str, Any]:
-        """Create a birthday entry, with the whole birthday convention filled in.
-
-        One call instead of create_event plus an update_event per person: the
-        title, recurrence, tag, visibility and reminders are not parameters
-        here, they are the convention every entry in the birthday calendar
-        follows. What gets written:
-
-        - Title "🎂 <name> (<birth year>)" - without the parentheses when no
-          birth year is known.
-        - An all-day, one-day event starting on the *birth* date, so each
-          occurrence's year minus the start year is the age being celebrated.
-          Without a birth year it starts on the next upcoming occurrence.
-        - recurrence "FREQ=YEARLY", tags ["Birthday"], visibility
-          "private", reminders ["-PT0M", "-P1D"] (on the day itself and the
-          day before). Entries written to the legacy "Geburtstage" calendar
-          are tagged "Geburtstag" instead, matching the entries already in
-          it, so one tag still covers the whole calendar.
-
-        Args:
-            name: The person's name, without the cake and without the year
-                (both are added). Passing a title read back from an existing
-                entry ("🎂 Dad (1975)") works too - the cake is not doubled
-                and the year in parentheses is read as the birth year.
-            date: The birthday as "MM-DD" (e.g. "07-04"), or as a full
-                "YYYY-MM-DD" whose year is the year of BIRTH. Never fill in
-                the current (or next) year to turn "on the 4th of July" into
-                a full date - that is the year of the next celebration, not a
-                birth year, and it would make the person 0 years old. Pass
-                "MM-DD" whenever the birth year is unknown. A 02-29 birthday
-                stays 02-29, and a yearly rule then only fires in leap years -
-                pass 02-28 or 03-01 instead if the entry should show up every
-                year.
-            year: Optional year of birth (e.g. 1975), only ever a year the
-                person was actually born in. May instead come from `date` or
-                from a trailing "(1975)" in `name`; naming it twice is fine as
-                long as the values agree, and conflicting values are an error.
-                An unknown birth year is fine - leave it out and the title
-                carries no year. A birth date that is still ahead is rejected.
-            calendar: Display name of the target calendar. Left out, it is
-                "Birthdays", except on a server that still has the
-                "Geburtstage" calendar an earlier version of this tool wrote
-                to and no "Birthdays" - there the existing calendar is used,
-                so birthdays stay in one place instead of being split across
-                two. Naming a calendar explicitly always uses that one.
-
-        Returns:
-            The created event dict, same shape as get_event's return value
-            (see get_event's docstring for the full key list).
-        """
-        target = calendar
-        if target is None:
-            # One extra listing, only when the caller named no calendar: which
-            # of the two conventions this server is on is a property of the
-            # account, not something the caller can be expected to know.
-            calendars = await _call(caldav_service.list_calendars)
-            target = event_mapping.resolve_birthday_calendar(
-                str(entry["name"]) for entry in calendars
-            )
-        try:
-            fields = event_mapping.birthday_fields(
-                name, date, year, tag=event_mapping.birthday_tag_for(target)
-            )
-        except TaskMcpError as exc:
-            raise ToolError(str(exc)) from exc
-        new_uid = await _call(caldav_service.create_event, target, fields)
-        event: dict[str, Any] = await _call(caldav_service.get_event, target, new_uid)
-        return event
-
-    @tool(annotations=_MODIFY)
-    async def update_event(
-        calendar_name: str,
-        event_uid: str,
-        title: str | None = None,
-        start: str | None = None,
-        end: str | None = None,
-        location: str | None = None,
-        description: str | None = None,
-        tags: list[str] | None = None,
-        status: str | None = None,
-        visibility: str | None = None,
-        recurrence: str | None = None,
-        exception_dates: list[str] | None = None,
-        reminders: list[str] | None = None,
-        url: str | None = None,
-        linked_task: str | None = None,
-        attendees: list[dict[str, Any]] | None = None,
-        clear_fields: list[str] | None = None,
-    ) -> dict[str, Any]:
-        """Update an existing event. Only fields that are explicitly given are changed.
-
-        Args:
-            calendar_name: Display name of the calendar containing the event.
-            event_uid: UID of the event to update.
-            (all other args): Same meaning and mapping as in create_event; a
-                field left as None is left unchanged. To move a single
-                occurrence of a recurring event, add its original date to
-                exception_dates and create a separate replacement event.
-            attendees: Optional, same shape as in create_event. Setting this
-                REPLACES the event's entire attendee list (it is not an
-                append). As in create_event, ORGANIZER is set to your own
-                account's address the first time attendees are added to an
-                event that has none yet; Nextcloud sends iMIP invitation
-                mails server-side once the event is saved, not this tool. To
-                respond to an event you were invited to (set your own RSVP
-                status), use respond_to_event instead of this tool.
-            clear_fields: Optional list of field names to clear (remove the
-                property entirely). Accepted values: "end", "location",
-                "description", "tags", "status", "visibility",
-                "recurrence", "exception_dates", "reminders", "url",
-                "linked_task", "attendees" (clearing "attendees"
-                removes every attendee and, if none remain, ORGANIZER too).
-                "title" and "start" cannot be cleared. Naming an unknown
-                field, or naming a field that is also given a new value in
-                the same call, is an error.
-
-        Returns:
-            The updated event dict, same shape as get_event's return
-            value (see get_event's docstring for the full key list).
-        """
-        fields = event_mapping.EventFields(
-            title=title,
-            start=start,
-            end=end,
-            location=location,
-            description=description,
-            tags=tags,
-            status=status,
-            visibility=visibility,
-            recurrence=recurrence,
-            exception_dates=exception_dates,
-            reminders=reminders,
-            url=url,
-            linked_task=linked_task,
-            attendees=attendees,
-            clear=tuple(clear_fields) if clear_fields else (),
-        )
-        await _call(caldav_service.update_event, calendar_name, event_uid, fields)
-        event: dict[str, Any] = await _call(caldav_service.get_event, calendar_name, event_uid)
-        return event
-
-    @tool(annotations=_MODIFY)
-    async def delete_event(calendar_name: str, event_uid: str) -> dict[str, str]:
-        """Permanently delete an event.
-
-        Args:
-            calendar_name: Display name of the calendar containing the event.
-            event_uid: UID of the event to delete.
-
-        Returns:
-            {"uid": event_uid} on success.
-        """
-        await _call(caldav_service.delete_event, calendar_name, event_uid)
-        return {"uid": event_uid}
+        items = [event_mapping.EventFields(**_given(event)) for event in events]
+        return _EVENT_ROWS.answer(await _call(caldav_service.create_events, calendar_name, items))
 
     @tool(annotations=_MODIFY)
     async def update_events(
-        calendar_name: str,
-        event_uids: list[str],
+        calendar_name: Calendar,
+        event_uids: EventUids,
         title: str | None = None,
         start: str | None = None,
         end: str | None = None,
         location: str | None = None,
-        description: str | None = None,
-        tags: list[str] | None = None,
-        status: str | None = None,
-        visibility: str | None = None,
-        recurrence: str | None = None,
-        exception_dates: list[str] | None = None,
-        reminders: list[str] | None = None,
+        description: NewDescription = None,
+        tags: NewTags = None,
+        add_tags: StrList | None = None,
+        remove_tags: StrList | None = None,
+        reminders: NewReminders = None,
+        recurrence: NewRecurrence = None,
+        exception_dates: ExceptionDates = None,
+        add_exception_dates: AddExceptionDates = None,
+        remove_exception_dates: RemoveExceptionDates = None,
+        status: Annotated[
+            str | None, Field(description='"confirmed", "tentative" or "cancelled".')
+        ] = None,
+        visibility: Visibility = None,
         url: str | None = None,
-        linked_task: str | None = None,
-        attendees: list[dict[str, Any]] | None = None,
-        clear_fields: list[str] | None = None,
+        attendees: Annotated[
+            Attendees | None,
+            Field(description="Replaces all attendees. Nextcloud sends new ones an invitation."),
+        ] = None,
+        clear_fields: Annotated[
+            StrList | None,
+            Field(
+                description="Names of inputs to empty, such as location or tags, or linked_task. "
+                "Not title or start."
+            ),
+        ] = None,
     ) -> dict[str, Any]:
-        """Update multiple events in a calendar with the same field patch.
+        """Change one or more events of one calendar. All of them get the same values.
 
-        The patch is validated up front before any writes take place. If the patch
-        is invalid or empty, the call fails immediately and no events are changed.
+        Only the values you give are changed, and empty ones are ignored. To remove a value, name
+        it in clear_fields.
 
-        Args:
-            calendar_name: Display name of the calendar containing the events.
-            event_uids: List of event UIDs to update. Max 200 UIDs per call.
-                Empty list is rejected. Duplicate UIDs are deduplicated while
-                preserving order.
-            (all other args): Same meaning and mapping as in update_event; fields left
-                as None are left unchanged. To clear fields, pass their names in
-                clear_fields.
+        Dates and reminders work as in create_events. Changing a repeating event changes all its
+        dates.
 
-        Returns:
-            Dict containing calendar_name, succeeded count, failed count,
-            and results list with per-UID statuses.
+        If one event fails, the others are still changed.
+
+        Returns {"events", "failed"}: the changed events as in list_events, and {"uid", "error"}
+        for each that failed.
         """
-        fields = event_mapping.EventFields(
-            title=title,
-            start=start,
-            end=end,
-            location=location,
-            description=description,
-            tags=tags,
-            status=status,
-            visibility=visibility,
-            recurrence=recurrence,
-            exception_dates=exception_dates,
-            reminders=reminders,
-            url=url,
-            linked_task=linked_task,
-            attendees=attendees,
-            clear=tuple(clear_fields) if clear_fields else (),
+        values = _given(
+            {
+                "title": title,
+                "start": start,
+                "end": end,
+                "location": location,
+                "description": description,
+                "tags": tags,
+                "add_tags": add_tags,
+                "remove_tags": remove_tags,
+                "reminders": reminders,
+                "recurrence": recurrence,
+                "exception_dates": exception_dates,
+                "add_exception_dates": add_exception_dates,
+                "remove_exception_dates": remove_exception_dates,
+                "status": status,
+                "visibility": visibility,
+                "url": url,
+                "attendees": [_given(attendee) for attendee in attendees or []],
+            }
         )
-        res: dict[str, Any] = await _call(
-            caldav_service.update_events, calendar_name, event_uids, fields
+        fields = event_mapping.EventFields(**values, clear=tuple(clear_fields or ()))
+        return _EVENT_ROWS.answer(
+            await _call(caldav_service.update_events, calendar_name, event_uids, fields)
         )
-        return res
 
     @tool(annotations=_MODIFY)
-    async def update_exdates(
-        calendar_name: str,
-        event_uids: list[str],
-        add: list[str] | None = None,
-        remove: list[str] | None = None,
-        ignore_non_occurrences: bool = True,
+    async def move_events(
+        calendar_name: Annotated[str, Field(description="Calendar the events are in now.")],
+        event_uids: EventUids,
+        target_calendar: Annotated[str, Field(description="Calendar to move them to.")],
     ) -> dict[str, Any]:
-        """Add or remove single exception dates on recurring events, without rewriting the rest.
+        """Move one or more events of one calendar to another calendar.
 
-        Use this - not update_event's exception_dates - whenever the goal is
-        "also skip these dates" or "no longer skip these dates". exception_dates
-        REPLACES an event's whole exception list, so it has to be handed every
-        date the series already skips, which means reading each event first and
-        writing dozens of dates back. This tool merges server-side: one call
-        carries only the dates that change, across as many series as needed.
+        If one event fails, the others are still moved. Calling this again with the same events is
+        safe.
 
-        Cancelling a day on several series at once (sick leave, holiday, a
-        block of school days) is the case it is built for: pass every affected
-        UID and the days themselves.
-
-        Args:
-            calendar_name: Display name of the calendar holding the events.
-            event_uids: UIDs of the events to change. Max 200 per call; an
-                empty list is rejected, duplicates are ignored.
-            add: Exception dates to add. A plain "YYYY-MM-DD" means the whole
-                day: on a timed series it cancels every occurrence that day,
-                whatever time the series starts - so the same list of days
-                works across series with different start times. An exact
-                ISO 8601 datetime cancels that one occurrence. Dates the event
-                already skips are left as they are.
-            remove: Exception dates to remove, so the occurrence happens again.
-                Same forms as `add`; a plain "YYYY-MM-DD" removes every
-                exception date the event has on that day.
-            ignore_non_occurrences: When true (the default), an entry that
-                changes nothing on a given event - a day that series does not
-                run on, a removal it never had - is reported under "skipped"
-                for that event and the rest are still applied. Set false to
-                have such an entry fail that event instead, leaving it
-                untouched; useful when a date is expected to exist everywhere
-                and a typo should not pass unnoticed.
-
-        Returns:
-            {"calendar_name", "succeeded", "failed", "results"}, where each
-            result is {"uid", "status": "ok"|"error"} plus, for "ok",
-            {"added", "removed", "total", "skipped": [{"value", "reason"}]} -
-            "total" being how many exception dates the event has afterwards.
-            The full list itself is deliberately not returned; read it with
-            get_event if it is really needed.
+        Returns {"events", "failed"}: the moved events as in list_events, and {"uid", "error"} for
+        each that failed.
         """
-        res: dict[str, Any] = await _call(
-            caldav_service.change_exdates,
-            calendar_name,
-            event_uids,
-            add,
-            remove,
-            ignore_non_occurrences,
+        return _EVENT_ROWS.answer(
+            await _call(caldav_service.move_events, calendar_name, event_uids, target_calendar)
         )
-        # `_batch_over_events` already reports in exactly this shape - the
-        # envelope keys and the per-event entries are the tool's surface as
-        # they come, so there is nothing to translate here.
-        return res
 
     @tool(annotations=_MODIFY)
-    async def delete_events(calendar_name: str, event_uids: list[str]) -> dict[str, Any]:
-        """Permanently delete multiple events from a calendar.
+    async def delete_events(calendar_name: Calendar, event_uids: EventUids) -> dict[str, Any]:
+        """Delete one or more events of one calendar. Confirm the events with the user first.
 
-        WARNING: this is irreversible from this server's point of view, and a
-        batch multiplies the damage a wrong UID list does. Confirm the list
-        with the user before calling this.
+        They go to Nextcloud's trash, and restore_from_trash brings them back. If the server has
+        its trash turned off, they are gone for good.
 
-        A UID that does not exist is reported as a failed entry; the other
-        events are still deleted.
+        A repeating event is deleted with all its dates. To skip one date, use add_exception_dates
+        in update_events.
 
-        Args:
-            calendar_name: Display name of the calendar containing the events.
-            event_uids: List of event UIDs to delete. Max 200 UIDs per call.
-                Empty list is rejected. Duplicate UIDs are deduplicated while
-                preserving order.
+        If one event fails, the others are still deleted.
 
-        Returns:
-            Dict containing calendar_name, "succeeded" count, "failed" count,
-            and results list with per-UID statuses.
+        Returns {"events", "failed"}: the deleted events as in list_events, and {"uid", "error"}
+        for each that failed.
         """
-        res: dict[str, Any] = await _call(caldav_service.delete_events, calendar_name, event_uids)
-        return res
-
-    @tool(annotations=_MODIFY)
-    async def move_event(
-        calendar_name: str,
-        event_uid: str,
-        target_calendar: str,
-        linked_task: str | None = None,
-        clear_fields: list[str] | None = None,
-    ) -> dict[str, str]:
-        """Move a calendar entry to a different calendar, optionally re-linking it too.
-
-        Args:
-            calendar_name: Display name of the source calendar.
-            event_uid: UID of the calendar entry to move.
-            target_calendar: Display name of the target calendar.
-            linked_task: Optional UID of the task to link the entry to, set in the
-                target calendar after the move succeeds - this saves a second
-                update_event call. As with update_event, this replaces the entry's
-                entire set of RELATED-TO links (including a "prerequisite" link);
-                link_task_to_event is the additive variant.
-            clear_fields: Optional ["linked_task"], to remove the entry's task
-                links instead. No other field names are allowed here (use
-                update_event for that), and setting and clearing the same field
-                in the same call is not allowed either.
-
-        Returns:
-            {"uid": ..., "from": source calendar, "to": target calendar,
-            "method": "MOVE" | "copied" | "already_there"}; additionally
-            "hierarchy": "set" | "cleared" if the link was also changed.
-            If only the link change fails, the error explicitly states that
-            the move itself succeeded.
-        """
-
-        res: dict[str, str] = await _call(
-            caldav_service.move_event,
-            calendar_name,
-            event_uid,
-            target_calendar,
-            linked_task,
-            tuple(clear_fields) if clear_fields else (),
+        return _EVENT_ROWS.answer(
+            await _call(caldav_service.delete_events, calendar_name, event_uids)
         )
-        return res
 
     @tool(annotations=_MODIFY)
     async def respond_to_event(
         calendar_name: str,
         event_uid: str,
-        response: str,
+        response: Annotated[str, Field(description='"accepted", "declined" or "tentative".')],
         comment: str | None = None,
-    ) -> dict[str, str]:
-        """Reply to a calendar invitation - set your own RSVP status on an event.
+    ) -> dict[str, Any]:
+        """Answer an invitation: set your own status on an event you were invited to.
 
-        Finds your own ATTENDEE entry on the event by matching it against
-        your account's CalDAV calendar-user-addresses, and sets its PARTSTAT.
-        Fails with a clear error if you are not listed as an attendee of this
-        event at all. Saves the event afterwards; Nextcloud's CalDAV server
-        propagates the reply to the organizer as an iMIP/iTIP REPLY mail
-        automatically - this tool does not send any mail itself.
+        Nextcloud sends the answer to the organizer by mail. Fails if you are not an attendee.
 
-        Args:
-            calendar_name: Display name of the calendar containing the event
-                (typically the calendar the invitation landed in).
-            event_uid: UID of the event to respond to.
-            response: One of "accepted" (accept), "cancelled" (decline),
-                "tentative" (tentative) -> ATTENDEE PARTSTAT.
-            comment: Optional comment to attach to the reply -> COMMENT.
-
-        Returns:
-            {"uid": event_uid, "response": response} on success.
+        Returns {"events"} with the changed event as in list_events.
         """
-        await _call(caldav_service.respond_to_event, calendar_name, event_uid, response, comment)
-        return {"uid": event_uid, "response": response}
+        return _EVENT_ROWS.answer(
+            await _call(
+                caldav_service.respond_to_event,
+                calendar_name,
+                event_uid,
+                response,
+                comment or None,
+            )
+        )
 
     @tool(annotations=_ADD)
     async def link_task_to_event(
@@ -1672,262 +980,111 @@ def build_server(
         task_uid: str,
         calendar_name: str,
         event_uid: str,
-        relation: str = "time_block",
-    ) -> dict[str, str]:
-        """Link an existing task to an existing calendar event (RELATED-TO).
+        relation: Annotated[
+            str,
+            Field(
+                description='"time_block": the event reserves time for the task. "prerequisite": '
+                "the event must happen before the task can be done."
+            ),
+        ] = "time_block",
+    ) -> dict[str, Any]:
+        """Link an existing task to an existing event.
 
-        The link is stored on the event (the Nextcloud Tasks UI would
-        misrender a task-side link as a broken subtask), and shows up in the
-        event's linked_tasks with a "relation" equal to the
-        `relation` value passed here - the request and response vocabulary
-        is identical ("time_block"/"prerequisite"), so a link written as
-        "time_block" reads back as "time_block", never "parent" or
-        similar internal RELTYPE naming.
+        The link is stored on the event, in linked_tasks. To find the events of a task, use
+        linked_task in list_events.
 
-        Args:
-            list_name: Display name of the task list containing the task.
-            task_uid: UID of the task to link.
-            calendar_name: Display name of the calendar containing the event.
-            event_uid: UID of the event to link.
-            relation: "time_block" (default) - the event reserves time to work
-                on the task; or "prerequisite" - the event must happen before
-                the task can be completed.
-
-        Returns:
-            {"task_uid", "event_uid", "relation"} on success.
+        Returns {"events"} with the changed event as in list_events.
         """
-        await _call(
-            caldav_service.link_task_to_event,
-            list_name,
-            task_uid,
-            calendar_name,
-            event_uid,
-            relation,
+        return _EVENT_ROWS.answer(
+            await _call(
+                caldav_service.link_task_to_event,
+                list_name,
+                task_uid,
+                calendar_name,
+                event_uid,
+                relation,
+            )
         )
-        return {"task_uid": task_uid, "event_uid": event_uid, "relation": relation}
-
-    @tool(annotations=_READ_ONLY)
-    async def list_events_for_task(
-        list_name: str,
-        task_uid: str,
-        calendar_names: list[str] | None = None,
-    ) -> list[dict[str, Any]]:
-        """Find events linked to a task - the task-side counterpart of link_task_to_event.
-
-        link_task_to_event stores the RELATED-TO link on the event only (see
-        its docstring for why), so there is normally no way to discover a
-        link starting from the task; this tool does the reverse lookup by
-        scanning the queried calendars' events for a linked_tasks
-        entry pointing at task_uid.
-
-        Args:
-            list_name: Display name of the task list containing the task.
-            task_uid: UID of the task to find linked events for.
-            calendar_names: Optional list of calendar display names to
-                search; None searches every event calendar on the account.
-
-        Returns:
-            Event dicts (same shape as list_events entries, each with an
-            added "calendar_name" key), sorted by start.
-        """
-        return await _call(
-            caldav_service.list_events_for_task,
-            list_name,
-            task_uid,
-            calendar_names=calendar_names,
-        )
-
-    @tool(annotations=_CREATE)
-    async def create_event_from_task(
-        list_name: str,
-        task_uid: str,
-        calendar_name: str,
-        start: str | None = None,
-        duration_minutes: int | None = None,
-        end: str | None = None,
-        description: str | None = None,
-        reminders: list[str] | None = None,
-        visibility: str | None = None,
-    ) -> dict[str, str]:
-        """Create a calendar event from an existing task (timeboxing) and link them.
-
-        Title, location and tags are copied from the task. The event is
-        linked back to the task via RELATED-TO (the "time_block" semantics of
-        link_task_to_event); the task itself is not modified. The new event's
-        linked_tasks will show this task with relation "time_block",
-        same as if link_task_to_event had been called explicitly.
-
-        Args:
-            list_name: Display name of the task list containing the task.
-            task_uid: UID of the task to convert.
-            calendar_name: Display name of the calendar for the new event.
-            start: Optional ISO 8601 start for the event; defaults to the
-                task's due_date (due date). Fails if neither is given. A
-                date-only start produces a one-day all-day event, and then
-                end (if given) must also be a date - see create_event's
-                start/end consistency rule.
-            duration_minutes: Event duration in minutes; ignored for all-day
-                events. Mutually exclusive with end - giving both is an
-                error naming both. With neither given, the event runs 60
-                minutes.
-            end: Optional explicit ISO 8601 end for the event, as an
-                alternative to duration_minutes (giving both is an error).
-            description: Optional event description. Left as None (the
-                default), the task's notes are copied as before; an
-                explicit "" sets an empty description instead of inheriting
-                notes.
-            reminders: Optional reminders for the new event, same format
-                as create_event's reminders -> VALARM.
-            visibility: Optional "public" / "private" / "confidential" for
-                the new event -> CLASS.
-
-        Returns:
-            {"uid": the new event's UID, "task_uid": task_uid}.
-        """
-        new_uid = await _call(
-            caldav_service.create_event_from_task,
-            list_name,
-            task_uid,
-            calendar_name,
-            start,
-            duration_minutes,
-            end,
-            description,
-            reminders,
-            visibility,
-        )
-        return {"uid": new_uid, "task_uid": task_uid}
 
     @tool(annotations=_READ_ONLY)
     async def get_agenda(
-        date: str,
-        calendar_names: list[str] | None = None,
-        list_names: list[str] | None = None,
+        date: Annotated[str, Field(description='The day, as "2027-01-04".')],
+        calendar_names: Annotated[
+            StrList | None, Field(description="Leave out for all calendars.")
+        ] = None,
+        list_names: Annotated[
+            StrList | None, Field(description="Leave out for all task lists.")
+        ] = None,
     ) -> dict[str, Any]:
-        """Return one day's calendar events and due tasks together (agenda view).
+        """Get the events of one day and the open tasks due on it.
 
-        Args:
-            date: The day as a date-only "YYYY-MM-DD" string. Day boundaries
-                are constructed in the server's default timezone (`MCP_DEFAULT_TIMEZONE`,
-                default Europe/Berlin), consistent with the naive-input rule used
-                everywhere else in this server.
-            calendar_names: Optional list of event calendars to include;
-                None means all.
-            list_names: Optional list of task lists to include; None means
-                all.
-
-        Returns:
-            {"date": the day, "events": event dicts (recurring events
-            expanded to that day's occurrences, sorted by start), "tasks":
-            open tasks due that day, each with an added "list" key}. Recurring
-            *tasks* are expanded to that day's occurrences too - see list_tasks
-            for what an expanded row can and cannot be used for (in short: read
-            it, act on its "series_uid", never on its own "uid"). Every
-            entry in both lists also carries "source_url" - the CalDAV URL of
-            the exact calendar/task list it came from (Nextcloud doesn't
-            enforce unique display names, so "calendar"/"list" alone can't
-            always tell two collections apart). Calendar/task-list listings
-            are cached for up to a minute, so a rename or deletion made in
-            the Nextcloud web UI can take that long to show up here.
+        Returns {"date", "events", "tasks"}: events as in list_events and tasks as in list_tasks,
+        with one row for each date of a repeating one.
         """
-        return await _call(
-            caldav_service.get_agenda,
-            date,
-            calendar_names=calendar_names,
-            list_names=list_names,
+        agenda = await _call(
+            caldav_service.get_agenda, date, calendar_names=calendar_names, list_names=list_names
         )
+        return {
+            "date": agenda["date"],
+            "events": _EVENT_ROWS.short(agenda["events"]),
+            "tasks": _TASK_ROWS.short(agenda["tasks"]),
+        }
 
     @tool(annotations=_READ_ONLY)
     async def list_tags(
-        calendar_names: list[str] | None = None,
-        list_names: list[str] | None = None,
+        calendar_names: Annotated[
+            StrList | None, Field(description="Leave out for all calendars, [] for none.")
+        ] = None,
+        list_names: Annotated[
+            StrList | None, Field(description="Leave out for all task lists, [] for none.")
+        ] = None,
     ) -> list[dict[str, Any]]:
-        """Get aggregated tags (CATEGORIES) and their frequency across collections.
+        """List all tags of events and tasks, including completed tasks.
 
-        Reads all VEVENT events and VTODO tasks (including completed tasks) from
-        the given calendars and lists. Aggregation is case-insensitive; the
-        reported tag name is the most frequent spelling, with ties broken
-        alphabetically first - so two identical calls don't answer differently
-        just because the server happened to sort differently.
+        Reads everything in full, so it can take a while.
 
-        NOTE: This is an expensive operation, since the collections are read in
-        full with no time window; other calls on the same CalDAV connection wait
-        while it runs.
-
-        Args:
-            calendar_names: List of calendar names. None = all calendars, [] = none.
-            list_names: List of task list names. None = all lists, [] = none.
-
-        Returns:
-            A list of {"tag": tag name, "count": count} dicts, sorted by count
-            descending, ties broken alphabetically by tag.
+        Returns one {"tag", "count"} per tag, the most used first. Spellings that differ only in
+        case count as one tag.
         """
         return await _call(
-            caldav_service.list_tags,
-            calendar_names=calendar_names,
-            list_names=list_names,
+            caldav_service.list_tags, calendar_names=calendar_names, list_names=list_names
         )
 
     @tool(annotations=_READ_ONLY)
     async def get_free_busy(
-        start: str,
-        end: str,
-        user: str | None = None,
+        start: Annotated[str, Field(description="ISO 8601 date or time.")],
+        end: Annotated[
+            str, Field(description="ISO 8601 date or time. A date includes the whole day.")
+        ],
+        user: Annotated[
+            str | None,
+            Field(description="Nextcloud user id or email of someone else. Leave out for you."),
+        ] = None,
     ) -> dict[str, Any]:
-        """Get busy time intervals in a date/time range, for yourself or another user.
+        """Get the busy times in a period, for you or another user.
 
-        Args:
-            start: ISO 8601 start of the range. Naive datetimes are interpreted
-                in the server's default timezone (`MCP_DEFAULT_TIMEZONE`, default Europe/Berlin);
-                a date-only value means the start of that day.
-            end: ISO 8601 end of the range. A date-only value includes that
-                entire day.
-            user: Optional Nextcloud user id or email of another account
-                to query. When omitted (default), returns your own
-                availability, computed by aggregating your own event
-                calendars. When given, this sends a CalDAV free-busy
-                scheduling request to the server for that user - the server
-                resolves `user`, not this tool; a user with no visible
-                scheduling info (unknown to the server, or with scheduling
-                disabled) produces an error rather than an empty result, so
-                it isn't mistaken for "fully free".
+        Cancelled events and events that do not block time are left out. Fails if Nextcloud knows
+        nothing about the other user, so an empty result means free.
 
-        Returns:
-            {"start": range start, "end": range end, "user": user,
-            "busy": merged, sorted busy intervals as a list of
-            {"start": iso, "end": iso} dicts}. Cancelled and "transparent"
-            (does-not-block-time) events are excluded from your own
-            availability; overlapping/back-to-back busy blocks are merged
-            into one interval.
+        Returns {"start", "end", "user", "busy"}: busy has one {"start", "end"} per block, and
+        blocks that touch are merged.
         """
-        return await _call(caldav_service.get_free_busy, start, end, user)
+        return await _call(caldav_service.get_free_busy, start, end, user or None)
 
     @tool(annotations=_ADD)
     async def share_calendar(
-        calendar_name: str,
-        recipient: str,
-        group: bool = False,
-        write_access: bool = False,
+        calendar_name: AnyCalendar,
+        recipient: Recipient,
+        group: IsGroup = False,
+        write_access: Annotated[
+            bool, Field(description="Allow changes. Otherwise read-only.")
+        ] = False,
     ) -> dict[str, Any]:
-        """Share a task list or event calendar with a Nextcloud user or group.
+        """Share a calendar or task list with a Nextcloud user or group.
 
-        Uses Nextcloud's own CalDAV sharing extension - this only works
-        against a real Nextcloud server, not a generic CalDAV server, since
-        it isn't part of any CalDAV RFC. Calling this again for the same
-        recipient updates their access level instead of creating a
-        duplicate share.
+        Sharing again with the same recipient changes their access.
 
-        Args:
-            calendar_name: Display name of the task list or event calendar
-                to share (resolved across both kinds).
-            recipient: Nextcloud user id (or group id when group=True) to
-                share with.
-            group: If True, recipient names a group instead of a user.
-            write_access: If True, grant read-write access; otherwise the
-                share is read-only.
-
-        Returns:
-            {"calendar_name", "recipient", "write_access"} on success.
+        Returns {"name", "recipient", "write_access"}.
         """
         return await _call(
             caldav_service.share_calendar, calendar_name, recipient, group, write_access
@@ -1935,107 +1092,67 @@ def build_server(
 
     @tool(annotations=_MODIFY)
     async def unshare_calendar(
-        calendar_name: str,
-        recipient: str,
-        group: bool = False,
-    ) -> dict[str, str]:
-        """Remove a user's or group's share of a task list or event calendar.
+        calendar_name: AnyCalendar, recipient: Recipient, group: IsGroup = False
+    ) -> dict[str, Any]:
+        """Stop sharing a calendar or task list with a user or group.
 
-        A no-op (not an error) if recipient doesn't currently have a share
-        of this calendar.
+        Also succeeds if it was not shared with them.
 
-        Args:
-            calendar_name: Display name of the task list or event calendar.
-            recipient: Nextcloud user id (or group id when group=True) to
-                unshare from.
-            group: If True, recipient names a group instead of a user.
-
-        Returns:
-            {"calendar_name", "recipient"} on success.
+        Returns {"name", "recipient"}.
         """
-        await _call(caldav_service.unshare_calendar, calendar_name, recipient, group)
-        return {"calendar_name": calendar_name, "recipient": recipient}
+        return await _call(caldav_service.unshare_calendar, calendar_name, recipient, group)
 
     @tool(annotations=_READ_ONLY)
-    async def list_calendar_shares(calendar_name: str) -> list[dict[str, Any]]:
-        """List everyone a task list or event calendar is currently shared with.
+    async def list_calendar_shares(calendar_name: AnyCalendar) -> list[dict[str, Any]]:
+        """List who a calendar or task list is shared with.
 
-        Args:
-            calendar_name: Display name of the task list or event calendar.
-
-        Returns:
-            A list of {"recipient": user/group id, "type": "user" or
-            "group", "write_access": bool, "status": invite status, e.g.
-            "accepted"/"pending"/"declined" (an unrecognized raw status
-            from the server comes back lowercased instead of being dropped)}
-            dicts.
+        Returns one {"recipient", "type", "write_access", "status"} per share. type is "user" or
+        "group", status is "accepted", "pending" or "declined".
         """
         return await _call(caldav_service.list_calendar_shares, calendar_name)
 
     @tool(annotations=_READ_ONLY)
     async def list_trash() -> list[dict[str, Any]]:
-        """List deleted tasks/events in Nextcloud's calendar trash bin.
+        """List deleted tasks, events, task lists and calendars in Nextcloud's trash.
 
-        Uses Nextcloud's calendar-trashbin DAV plugin; on a server without
-        it, this fails with a clean "trash bin not available" error instead
-        of a raw HTTP error.
+        The newest is first. Notes are not in here.
 
-        Returns:
-            A list of {"id": trash item id (pass to restore_from_trash),
-            "title": title if derivable from the item's data or None,
-            "type": "task"/"event"/None, "calendar": the original
-            calendar's URI if reported by the server or None, "deleted_at":
-            ISO 8601 deletion timestamp or None} dicts.
+        Returns one {"id", "type", "title", "deleted_at"} each, plus the list or calendar a task
+        or event was in. type is "task", "event", "task list" or "calendar".
         """
-        return await _call(caldav_service.list_trash)
+        return [_without_empty(item) for item in await _call(caldav_service.list_trash)]
 
     @tool(annotations=_ADD)
-    async def restore_from_trash(id: str) -> dict[str, str]:
-        """Restore a deleted task/event from the trash bin to its original calendar.
+    async def restore_from_trash(
+        ids: Annotated[StrList, Field(description="1 to 200 ids from list_trash.")],
+    ) -> dict[str, Any]:
+        """Bring deleted tasks, events, task lists or calendars back to where they were.
 
-        Args:
-            id: Trash item id, as returned by list_trash's "id" field.
+        If one fails, the others are still restored.
 
-        Returns:
-            {"id": id} on success.
+        Returns {"items", "failed"}: the restored items as in list_trash, and {"id", "error"} for
+        each that failed.
         """
-        await _call(caldav_service.restore_from_trash, id)
-        return {"id": id}
+        result = await _call(caldav_service.restore_from_trash, ids)
+        return {**result, "items": [_without_empty(item) for item in result["items"]]}
 
     @tool(annotations=_READ_ONLY)
-    async def export_calendar(calendar_name: str) -> dict[str, str]:
-        """Export a task list or event calendar as a single ICS (VCALENDAR) text.
+    async def export_calendar(calendar_name: AnyCalendar) -> dict[str, str]:
+        """Export a whole calendar or task list as iCalendar (ICS) text.
 
-        Args:
-            calendar_name: Display name of the task list or event calendar
-                to export (resolved across both kinds).
-
-        Returns:
-            {"calendar_name", "ics": the full VCALENDAR text, containing
-            every task/event in the calendar}.
+        Returns {"name", "ics"}.
         """
         return await _call(caldav_service.export_calendar, calendar_name)
 
     @tool(annotations=_CREATE)
-    async def import_ics(calendar_name: str, ics: str) -> dict[str, Any]:
-        """Import ICS (VCALENDAR) text into an existing task list or event calendar.
+    async def import_ics(
+        calendar_name: AnyCalendar,
+        ics: Annotated[str, Field(description="A VCALENDAR with at least one event or task.")],
+    ) -> dict[str, Any]:
+        """Import events and tasks from iCalendar (ICS) text into a calendar or task list.
 
-        Top-level VEVENT/VTODO components are grouped by UID, so a recurring
-        event/task and its override instances are saved together as one
-        calendar object. A component whose kind (event/task) the target
-        calendar doesn't support is skipped rather than failing the whole
-        import.
-
-        Args:
-            calendar_name: Display name of the target task list or event
-                calendar (resolved across both kinds).
-            ics: Full ICS text; must be a VCALENDAR containing at least one
-                VEVENT or VTODO.
-
-        Returns:
-            {"calendar_name", "imported": number of calendar objects
-            created, "skipped": number skipped because the target
-            calendar doesn't support that component kind}.
+        Returns {"name", "imported", "skipped"}. skipped counts what this calendar cannot hold,
+        such as events in a task list.
         """
         return await _call(caldav_service.import_ics, calendar_name, ics)
 
@@ -2044,196 +1161,140 @@ def build_server(
     # ------------------------------------------------------------------
 
     @tool(annotations=_READ_ONLY)
-    async def list_notes(category: str | None = None) -> list[dict[str, Any]]:
-        """List all Nextcloud notes (title/category/favorite only, not content).
+    async def list_notes(
+        category: Annotated[str | None, Field(description="Only notes in this category.")] = None,
+        search_text: Annotated[
+            str | None, Field(description="Text in the title or content, ignoring case.")
+        ] = None,
+    ) -> list[dict[str, Any]]:
+        """Find notes, or list all of them.
 
-        Args:
-            category: Optional category name to filter by.
-
-        Returns:
-            A list of {"id": note id, "title": title, "category": category
-            name or None, "favorite": bool, "modified": ISO 8601 last-modified
-            timestamp or None} dicts. Note content is not included here - use
-            get_note to read a specific note's content.
+        Returns one dict per note: id, title, category, favorite, modified. A missing key means
+        empty. get_note returns the content.
         """
-        return await _call_notes(notes_svc.list_notes(category))
+        rows = await _call_notes(notes_svc.list_notes(category, search_text))
+        return [_without_empty(row) for row in rows]
 
     @tool(annotations=_READ_ONLY)
     async def get_note(note_id: int) -> dict[str, Any]:
-        """Fetch a single note by id, including its full content.
+        """Get one note with its content.
 
-        Args:
-            note_id: The note's id, as returned by list_notes/search_notes.
-
-        Returns:
-            {"id", "title", "category" (or None), "content": full content,
-            "favorite": bool, "modified": ISO 8601 last-modified timestamp or
-            None, "read_only": True if the note is read-only}.
+        Returns the same keys as list_notes, plus content and read_only.
         """
-        return await _call_notes(notes_svc.get_note(note_id))
+        return _without_empty(await _call_notes(notes_svc.get_note(note_id)), keep=("content",))
 
     @tool(annotations=_CREATE)
-    async def create_note(
-        title: str,
-        category: str | None = None,
-        content: str | None = None,
-        favorite: bool | None = None,
-    ) -> dict[str, Any]:
-        """Create a new Nextcloud note.
+    async def create_notes(notes: NewNotesList) -> dict[str, Any]:
+        """Create one or more notes.
 
-        Args:
-            title: Note title.
-            category: Optional category name.
-            content: Optional initial content.
-            favorite: Optional favorite flag (defaults to false server-side).
+        If one note fails, the others are still created.
 
-        Returns:
-            The created note, same shape as get_note's return value.
+        Returns {"notes", "failed"}: the new notes as in list_notes, and {"title", "error"} for
+        each that failed.
         """
-        fields = notes_mapping.NoteFields(
-            title=title, category=category, content=content, favorite=favorite
-        )
-        return await _call_notes(notes_svc.create_note(fields))
+        items = [notes_mapping.NoteFields(**_given(note)) for note in notes]
+        return _note_answer(await _call_notes(notes_svc.create_notes(items)))
 
     @tool(annotations=_MODIFY)
-    async def update_note(
-        note_id: int,
+    async def update_notes(
+        note_ids: NoteIds,
         title: str | None = None,
+        content: Annotated[
+            str | None,
+            Field(
+                description="Replaces the whole content. For a part of it, use append_to_note, "
+                "replace_in_note or update_note_section."
+            ),
+        ] = None,
         category: str | None = None,
-        content: str | None = None,
         favorite: bool | None = None,
+        clear_fields: Annotated[
+            StrList | None, Field(description='What to empty: "category", "content".')
+        ] = None,
     ) -> dict[str, Any]:
-        """Update an existing note. Only fields that are explicitly given are changed.
+        """Change one or more notes. All of them get the same values.
 
-        Args:
-            note_id: The note's id.
-            title: New title, or None to leave unchanged.
-            category: New category, or None to leave unchanged.
-            content: New full content - this REPLACES the existing content
-                (use append_to_note to add to it, replace_in_note to change
-                one passage, or update_note_section to change one Markdown
-                section instead), or None to leave unchanged.
-            favorite: New favorite flag, or None to leave unchanged.
+        Only the values you give are changed, and empty ones are ignored. To remove a value, name
+        it in clear_fields.
 
-        At least one field must be given.
+        If one note fails, the others are still changed.
 
-        Returns:
-            The updated note, same shape as get_note's return value.
+        Returns {"notes", "failed"}: the changed notes as in list_notes, and {"id", "error"} for
+        each that failed.
         """
-        fields = notes_mapping.NoteFields(
-            title=title, category=category, content=content, favorite=favorite
+        values = _given(
+            {"title": title, "content": content, "category": category, "favorite": favorite}
         )
-        return await _call_notes(notes_svc.update_note(note_id, fields))
-
-    @tool(annotations=_MODIFY)
-    async def replace_in_note(note_id: int, old_text: str, new_text: str) -> dict[str, Any]:
-        """Replace exactly one occurrence of a text passage in a note's content.
-
-        The targeted alternative to update_note's whole-content `content`:
-        instead of re-sending the full content to change one passage, send
-        only the passage. `old_text` must match the current content exactly
-        (character for character, including whitespace and newlines; may
-        span multiple lines) and exactly once - zero matches or more than
-        one match is an error and nothing is changed. On an "occurs N
-        times" error, retry with more surrounding context in `old_text` (and the
-        same context repeated in `new_text`) so it matches exactly once.
-
-        Read-then-write like append_to_note, so not atomic - a concurrent
-        edit between the read and the write may be lost.
-
-        Args:
-            note_id: The note's id.
-            old_text: Existing text to replace, exactly as it appears in the content.
-            new_text: Replacement text (may be empty to delete the passage).
-
-        Returns:
-            The updated note, same shape as get_note's return value.
-        """
-        return await _call_notes(notes_svc.replace_in_note(note_id, old_text, new_text))
-
-    @tool(annotations=_MODIFY)
-    async def update_note_section(note_id: int, section: str, content: str) -> dict[str, Any]:
-        """Replace one Markdown section of a note - heading line plus body.
-
-        `section` is an ATX heading prefix like "## 7." that must select
-        exactly one heading line of the same level (same number of '#')
-        starting with it; the match stops at a word boundary, so "## 7"
-        does not select "## 75. History" and "## 7.1" does not select
-        "## 7.1.1 Details". The section runs from that
-        heading up to the next heading of the same or a higher level (or
-        the end of the note). Heading-shaped lines inside fenced code
-        blocks or a leading YAML front matter block are ignored; setext
-        (underlined) headings are not recognized.
-
-        `content` replaces the whole section INCLUDING its heading line, so
-        start it with the (possibly renamed) heading. An empty `content`
-        removes the section entirely.
-
-        Read-then-write like append_to_note, so not atomic - a concurrent
-        edit between the read and the write may be lost.
-
-        Args:
-            note_id: The note's id.
-            section: Heading prefix selecting the section, e.g. "## 7."
-                or "### Offene Punkte".
-            content: The section's new text, starting with its heading line.
-
-        Returns:
-            The updated note, same shape as get_note's return value.
-        """
-        return await _call_notes(notes_svc.replace_note_section(note_id, section, content))
+        fields = notes_mapping.NoteFields(**values)
+        return _note_answer(
+            await _call_notes(notes_svc.update_notes(note_ids, fields, clear_fields or ()))
+        )
 
     @tool(annotations=_CREATE)
     async def append_to_note(note_id: int, text: str) -> dict[str, Any]:
-        """Append text to an existing note's content, keeping what's already there.
+        """Add text to the end of a note, after a blank line.
 
-        Reads the note's current content and writes it back with `text`
-        appended (separated by a blank line if the note already has content).
-        Not an atomic server-side append - the Notes API has none - so a
-        concurrent edit to the same note between the read and the write may
-        be lost.
-
-        Args:
-            note_id: The note's id.
-            text: Text to append.
-
-        Returns:
-            The updated note, same shape as get_note's return value.
+        Returns {"notes"} with the changed note as in list_notes.
         """
-        return await _call_notes(notes_svc.append_note(note_id, text))
-
-    @tool(annotations=_READ_ONLY)
-    async def search_notes(search_text: str, category: str | None = None) -> list[dict[str, Any]]:
-        """Search notes by a case-insensitive substring match over title and content.
-
-        The Notes API has no server-side full-text search, so this fetches
-        the (optionally category-filtered) notes and filters client-side.
-
-        Args:
-            search_text: Substring to search for in the title or content.
-            category: Optional category name to narrow the search to first.
-
-        Returns:
-            Matching notes, same shape as list_notes's return value (no content).
-        """
-        return await _call_notes(notes_svc.search_notes(search_text, category))
+        return _note_answer(await _call_notes(notes_svc.append_note(note_id, text)))
 
     @tool(annotations=_MODIFY)
-    async def delete_note(note_id: int) -> dict[str, int]:
-        """Permanently delete a Nextcloud note.
+    async def replace_in_note(
+        note_id: int,
+        old_text: Annotated[
+            str,
+            Field(
+                description="Must be in the content exactly once, character for character. If it "
+                "is there more often, include more of the text around it."
+            ),
+        ],
+        new_text: Annotated[str, Field(description="Leave empty to delete old_text.")],
+    ) -> dict[str, Any]:
+        """Replace one passage in a note and leave the rest as it is.
 
-        WARNING: this is irreversible from this server's point of view -
-        this server cannot restore a deleted note. Confirm with the user
-        before calling this.
-
-        Args:
-            note_id: The note's id, as returned by list_notes/search_notes.
-
-        Returns:
-            {"id": note_id} on success.
+        Returns {"notes"} with the changed note as in list_notes.
         """
-        await _call_notes(notes_svc.delete_note(note_id))
-        return {"id": note_id}
+        return _note_answer(
+            await _call_notes(notes_svc.replace_in_note(note_id, old_text, new_text))
+        )
+
+    @tool(annotations=_MODIFY)
+    async def update_note_section(
+        note_id: int,
+        section: Annotated[
+            str,
+            Field(
+                description='Start of the heading line, such as "## 7." or "### Open points". '
+                "Must fit exactly one heading."
+            ),
+        ],
+        content: Annotated[
+            str,
+            Field(description="The new section, with its heading line. Empty deletes the section."),
+        ],
+    ) -> dict[str, Any]:
+        """Replace one Markdown section of a note.
+
+        A section goes from its heading to the next heading of the same or a higher level.
+
+        Returns {"notes"} with the changed note as in list_notes.
+        """
+        return _note_answer(
+            await _call_notes(notes_svc.replace_note_section(note_id, section, content))
+        )
+
+    @tool(annotations=_MODIFY)
+    async def delete_notes(note_ids: NoteIds) -> dict[str, Any]:
+        """Delete one or more notes. Confirm the notes with the user first.
+
+        restore_from_trash cannot bring notes back.
+
+        If one note fails, the others are still deleted.
+
+        Returns {"notes", "failed"}: the deleted notes as in list_notes, and {"id", "error"} for
+        each that failed.
+        """
+        return _note_answer(await _call_notes(notes_svc.delete_notes(note_ids)))
 
     if settings.files_allowed_paths:
         _register_file_tools(
@@ -2245,6 +1306,7 @@ def build_server(
                 password=settings.caldav_password,
                 allowed_paths=settings.files_allowed_paths,
                 timeout=settings.caldav_timeout_seconds,
+                link_base=settings.link_base_url,
             ),
         )
 
@@ -2257,60 +1319,50 @@ def _register_file_tools(
     """Register the read-only Nextcloud Files tools (opt-in via the allow-list)."""
 
     @tool(annotations=_READ_ONLY)
-    async def list_files(path: str | None = None) -> dict[str, Any]:
-        """List a folder in Nextcloud Files (read-only, allowed folders only).
+    async def list_files(
+        path: Annotated[
+            str | None,
+            Field(description='Folder, such as "/School/LF04". Leave out for the allowed folders.'),
+        ] = None,
+    ) -> dict[str, Any]:
+        """List a folder in Nextcloud Files. Only the folders allowed on the server can be read.
 
-        Only folders configured in NEXTCLOUD_FILES_ALLOWED_PATHS (and
-        everything below them) can be seen. Call without a path first to get
-        the allowed folders.
-
-        Args:
-            path: Folder path inside the user's files, e.g. "/Schule/LF04".
-                Omit to list the allowed top-level folders.
-
-        Returns:
-            {"path": the listed folder (None for the allowed-folder overview),
-            "entries": [{"path", "name", "type": "folder"|"file", "size":
-            bytes or None, "content_type": MIME type for files, "modified":
-            HTTP date string}]}, folders first, then by name.
+        Returns {"path", "entries"}: one {"path", "name", "type", "size", "content_type",
+        "modified"} per entry, folders first. type is "folder" or "file", size is in bytes.
         """
-        return await _call_notes(files_svc.list_files(path))
+        result = await _call_notes(files_svc.list_files(path))
+        return {**result, "entries": [_without_empty(entry) for entry in result["entries"]]}
 
     @tool(annotations=_READ_ONLY)
-    async def read_file(path: str, max_bytes: int | None = None) -> dict[str, Any]:
-        """Read a text file from Nextcloud Files (UTF-8 only, e.g. .md/.txt/.csv).
+    async def read_file(
+        path: Annotated[str, Field(description='File, such as "/School/LF04/RAID.md".')],
+        max_bytes: Annotated[
+            int | None, Field(description="Default 200000, at most 1000000.")
+        ] = None,
+    ) -> dict[str, Any]:
+        """Read a text file from Nextcloud Files, such as .md, .txt or .csv.
 
-        Binary files (images, PDFs, Office documents) are refused, not
-        converted.
+        Images, PDFs and Office documents are refused.
 
-        Args:
-            path: File path inside the user's files, e.g. "/Schule/LF04/RAID.md".
-            max_bytes: Read at most this many bytes (default 200000, capped at
-                1000000). Longer files come back cut, with truncated=True.
-
-        Returns:
-            {"path", "content_type", "content": the text, "truncated": bool}.
+        Returns {"path", "content_type", "content", "truncated"}. truncated is true if the file is
+        longer than max_bytes.
         """
         return await _call_notes(files_svc.read_file(path, max_bytes))
 
     @tool(annotations=_READ_ONLY)
-    async def search_files(name: str, path: str | None = None, limit: int = 50) -> list[Any]:
-        """Find files and folders by name in Nextcloud Files (not by content).
+    async def search_files(
+        name: Annotated[str, Field(description="Part of the file or folder name.")],
+        path: Annotated[
+            str | None, Field(description="Folder to search in. Leave out for all allowed ones.")
+        ] = None,
+        limit: Annotated[int, Field(description="At most 200.")] = 50,
+    ) -> list[Any]:
+        """Find files and folders in Nextcloud Files by name, not by content.
 
-        Uses Nextcloud's WebDAV search over the allowed folders, matching
-        `name` as a substring of the file name. There is no full-text search
-        of file contents.
-
-        Args:
-            name: Part of the file or folder name to look for, e.g. "RAID".
-            path: Optional folder to search below; defaults to every allowed
-                folder.
-            limit: Maximum results (default 50, capped at 200).
-
-        Returns:
-            Matching entries, same shape as one entry of list_files.
+        Returns entries as in list_files.
         """
-        return await _call_notes(files_svc.search_files(name, path, limit))
+        rows = await _call_notes(files_svc.search_files(name, path, limit))
+        return [_without_empty(row) for row in rows]
 
 
 def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
