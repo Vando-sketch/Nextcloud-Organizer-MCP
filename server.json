@@ -13,10 +13,16 @@
       "registryBaseUrl": "https://pypi.org",
       "identifier": "nextcloud-organizer-mcp",
       "version": "0.2.2",
+      "runtimeHint": "uvx",
       "transport": {
-        "type": "streamable-http",
-        "url": "http://127.0.0.1:8000/mcp"
+        "type": "stdio"
       },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "stdio"
+        }
+      ],
       "environmentVariables": [
         {
           "name": "NEXTCLOUD_BASE_URL",
@@ -32,17 +38,6 @@
           "name": "NEXTCLOUD_APP_PASSWORD",
           "description": "Nextcloud app password (Settings > Security > Devices & sessions), never the account password.",
           "isRequired": true,
-          "isSecret": true
-        },
-        {
-          "name": "PUBLIC_BASE_URL",
-          "description": "The exact public URL clients use to reach this server; required for the OAuth 2.1 flow.",
-          "isRequired": true
-        },
-        {
-          "name": "MCP_OAUTH_PASSWORD",
-          "description": "Password for the OAuth consent page; required unless the server is bound and reached locally only.",
-          "isRequired": false,
           "isSecret": true
         }
       ]

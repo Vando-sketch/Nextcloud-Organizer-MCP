@@ -1,6 +1,6 @@
-# Run the server in a container. See docs/docker.md.
+# Run the server in a container. Guide: docs/deployment.md, details: docs/docker.md.
 #
-#   cp .env.example .env    # then edit it (or export the variables instead)
+#   Put the five required settings in a .env file next to this one, then:
 #   docker compose up -d
 #
 # The server speaks plain HTTP and does not handle TLS. Put a reverse proxy or
@@ -31,6 +31,11 @@ services:
       MCP_HOST: 0.0.0.0
       MCP_PORT: "8000"
       MCP_OAUTH_STATE_DIR: /data
+      # Requests from the Docker host (your proxy or tunnel) arrive from the
+      # gateway address of the network below. Trusting exactly that address lets
+      # the login page count wrong passwords per visitor. Without it all visitors
+      # look the same, and a stranger's attempts would lock you out too.
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-10.213.45.1}
     ports:
       # Loopback only: the reverse proxy or tunnel on this host is the public
       # entry point. Change the left-hand side to expose it differently.
@@ -39,6 +44,15 @@ services:
       # OAuth client registrations and tokens. Without it, connected clients
       # must re-authorize after every container re-creation.
       - oauth-state:/data
+
+networks:
+  default:
+    ipam:
+      config:
+        # Fixed so the gateway address above is known. If it clashes with a
+        # network of yours, change it here and in FORWARDED_ALLOW_IPS.
+        - subnet: 10.213.45.0/29
+          gateway: 10.213.45.1
 
 volumes:
   oauth-state:
