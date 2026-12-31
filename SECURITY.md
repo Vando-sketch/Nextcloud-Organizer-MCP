@@ -12,7 +12,7 @@ reproduce an issue on the latest release (or on `main`) before reporting it.
 
 | Version         | Supported |
 | --------------- | --------- |
-| latest `0.x`    | Yes       |
+| latest `1.x`    | Yes       |
 | older releases  | No        |
 
 ## Reporting a vulnerability

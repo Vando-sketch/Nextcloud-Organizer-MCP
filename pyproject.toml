@@ -1,13 +1,13 @@
 [project]
 name = "nextcloud-organizer-mcp"
-version = "0.2.2"
+version = "1.0.1"
 description = "MCP server for managing Nextcloud tasks, calendars and notes via natural language"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
 authors = [{ name = "Vando" }]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -43,6 +43,8 @@ dependencies = [
     "cryptography>=50.0.0",
     # dnspython < 2.9.2 (CPU and memory exhaustion), via caldav and fastmcp.
     "dnspython>=2.9.2",
+    # pyjwt < 2.15.0 (signature checks that can be bypassed), via mcp.
+    "pyjwt>=2.15.0",
 ]
 
 [project.urls]
