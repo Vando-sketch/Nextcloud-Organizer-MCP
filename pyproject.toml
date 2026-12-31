@@ -1,6 +1,6 @@
 [project]
 name = "nextcloud-organizer-mcp"
-version = "1.0.0"
+version = "1.0.1"
 description = "MCP server for managing Nextcloud tasks, calendars and notes via natural language"
 readme = "README.md"
 license = "MIT"
@@ -43,6 +43,8 @@ dependencies = [
     "cryptography>=50.0.0",
     # dnspython < 2.9.2 (CPU and memory exhaustion), via caldav and fastmcp.
     "dnspython>=2.9.2",
+    # pyjwt < 2.15.0 (signature checks that can be bypassed), via mcp.
+    "pyjwt>=2.15.0",
 ]
 
 [project.urls]
