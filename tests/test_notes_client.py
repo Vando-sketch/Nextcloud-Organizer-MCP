@@ -7,6 +7,7 @@ how test_caldav_client.py mocks the `caldav` library's DAVClient.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 from collections.abc import Callable
 from typing import Any
@@ -369,21 +370,65 @@ def test_missing_notes_app_is_named():
         _run(service.create_notes([NoteFields(title="A")]))
 
 
-def test_links_point_to_the_note_when_turned_on():
-    service = NotesService(
+def _linking_service(handler, navigation) -> NotesService:
+    """`navigation` answers the question how the server writes its own addresses."""
+
+    async def with_navigation(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/ocs/v2.php/core/navigation/apps":
+            return navigation(request)
+        response = handler(request)
+        return await response if inspect.isawaitable(response) else response
+
+    return NotesService(
         base_url="http://internal",
         username="u",
         password="p",
-        transport=httpx.MockTransport(_server(_stored(5), [])),
+        transport=httpx.MockTransport(with_navigation),
         link_base="https://cloud.example.com/",
     )
-    link = "https://cloud.example.com/index.php/apps/notes/note/5"
+
+
+@pytest.mark.parametrize("prefix", ["", "/index.php"])
+def test_links_point_to_the_note_when_turned_on(prefix):
+    asked = []
+
+    def navigation(request):
+        asked.append(request.headers["OCS-APIRequest"])
+        apps = [
+            {"id": "files", "href": f"http://internal{prefix}/apps/files/"},
+            {"id": "notes", "href": f"http://internal{prefix}/apps/notes/"},
+        ]
+        return _json_response(200, {"ocs": {"data": apps}})
+
+    service = _linking_service(_server(_stored(5), []), navigation)
+    link = f"https://cloud.example.com{prefix}/apps/notes/note/5"
 
     assert _run(service.get_note(5))["nextcloud_link"] == link
     changed = _run(service.append_note(5, "x"))["notes"][0]
     assert changed["nextcloud_link"] == link
     # A deleted note has nothing to open any more.
     assert "nextcloud_link" not in _run(service.delete_notes([5]))["notes"][0]
+    assert asked == ["true"]  # once is enough
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        httpx.Response(503),
+        httpx.Response(200, json={"ocs": {"data": []}}),
+        httpx.Response(200, json=[]),
+        httpx.ConnectError("down"),
+    ],
+)
+def test_a_note_is_returned_even_if_the_form_of_links_is_unknown(answer):
+    def navigation(request):
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    note = _run(_linking_service(_server(_stored(5), []), navigation).get_note(5))
+
+    assert note["nextcloud_link"] == "https://cloud.example.com/index.php/apps/notes/note/5"
 
 
 # --- append_note ---

@@ -11,7 +11,7 @@ from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, PropertyMock, patch
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -3363,6 +3363,22 @@ def test_a_task_row_links_to_the_tasks_app(linking_service, principal):
     assert row["nextcloud_link"] == (
         "https://cloud.example.com/index.php/apps/tasks/calendars/personal/tasks/a.ics"
     )
+
+
+def test_a_task_link_names_the_file_the_way_the_tasks_app_does(linking_service, principal):
+    """Checked in the Tasks app 0.18.1: it compares the name in Nextcloud's own spelling."""
+    obj = _todo_obj("a", title="a")
+    obj.url = (
+        "https://cloud.example.com/remote.php/dav/calendars/u/"
+        "shared_by_anna%20b%40example.com/we%20ird%40x%25%20%C3%BC.ics"
+    )
+    _list_of(principal, obj)
+
+    [row] = linking_service.list_tasks("Personal")
+
+    _, _, collection, _, name = row["nextcloud_link"].rsplit("/", 4)
+    assert unquote(collection) == "shared_by_anna%20b@example.com"
+    assert unquote(name) == "we%20ird@x%25%20%c3%bc.ics"
 
 
 def test_an_event_row_links_to_the_calendar_app(linking_service, principal):
@@ -9228,3 +9244,79 @@ def test_a_finished_date_is_stored_without_a_link_back(service, monkeypatch):
     assert todo.call_args.kwargs["parent"] is calendar
     todo.return_value.save.assert_called_once_with()
     calendar.save_todo.assert_not_called()
+
+
+# --- VTIMEZONE as Nextcloud's own apps read it ---
+
+
+def _offset_in_ical_js(vtimezone: Any, moment: datetime) -> timedelta:
+    """The offset at a time in UTC, the way ical.js in the Calendar app finds it.
+
+    It takes the first date of each RDATE line, and DTSTART only without any.
+    """
+    changes = []
+    for part in vtimezone.subcomponents:
+        lines = part.get("RDATE", [])
+        dates = [line.dts[0].dt for line in (lines if isinstance(lines, list) else [lines])]
+        changes += [(d - part.TZOFFSETFROM, part.TZOFFSETTO) for d in dates or [part.DTSTART]]
+    return max(change for change in changes if change[0] <= moment)[1]
+
+
+@pytest.mark.parametrize(
+    "zone",
+    [
+        "Europe/Berlin",
+        "America/New_York",
+        "America/Santiago",
+        "Australia/Lord_Howe",
+        "Europe/Dublin",
+        "Europe/Istanbul",
+        "Asia/Kolkata",
+    ],
+)
+def test_the_calendar_app_finds_the_right_offset_in_every_month(zone):
+    tz = ZoneInfo(zone)
+    text = caldav_client_module._vtimezone(tz).to_ical()
+    [vtimezone] = Calendar.from_ical(
+        b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\n" + text + b"END:VCALENDAR\r\n"
+    ).walk("VTIMEZONE")
+
+    for year in (1995, 2026, 2027, 2060, 2099):
+        for month in range(1, 13):
+            moment = datetime(year, month, 15, 12)
+            expected = moment.replace(tzinfo=timezone.utc).astimezone(tz).utcoffset()
+            assert _offset_in_ical_js(vtimezone, moment) == expected, moment
+
+
+def test_a_clock_change_is_given_by_the_clock_before_it():
+    """28 March 2027, 01:00 UTC: 02:00 becomes 03:00 in Berlin."""
+    vtimezone = caldav_client_module._vtimezone(ZoneInfo("Europe/Berlin"))
+
+    before, after = datetime(2027, 3, 28, 0, 59), datetime(2027, 3, 28, 1, 0)
+    assert _offset_in_ical_js(vtimezone, before) == timedelta(hours=1)
+    assert _offset_in_ical_js(vtimezone, after) == timedelta(hours=2)
+
+
+def test_changing_an_event_repairs_the_zone_an_older_version_wrote(service, principal):
+    event = Event()
+    event.add("uid", "event-1")
+    event_mapping.apply_event_fields(
+        event, event_mapping.EventFields(title="S", start="2027-07-15T09:00 America/New_York")
+    )
+    vcal = _wrap_in_vcalendar(event)
+    old = Timezone.from_tzinfo(ZoneInfo("America/New_York"), tzid="America/New_York")
+    foreign = Timezone.from_tzinfo(ZoneInfo("Asia/Tokyo"), tzid="Asia/Tokyo")
+    vcal.subcomponents[:0] = [old, foreign]
+    obj = _make_event_obj(event)
+    obj.icalendar_instance = vcal
+    calendar = _make_calendar("Events", components=["VEVENT"])
+    calendar.event_by_uid.return_value = obj
+    principal.calendars.return_value = [calendar]
+
+    service.update_events("Events", ["event-1"], event_mapping.EventFields(title="New"))
+
+    zones = {str(c["TZID"]): c for c in vcal.walk("VTIMEZONE")}
+    assert sorted(zones) == ["America/New_York", "Asia/Tokyo"]
+    assert _offset_in_ical_js(zones["America/New_York"], datetime(2027, 7, 15)) == timedelta(
+        hours=-4
+    )

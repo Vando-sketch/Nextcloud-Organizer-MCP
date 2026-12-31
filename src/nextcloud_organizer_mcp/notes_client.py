@@ -95,6 +95,9 @@ class NotesService:
     ) -> None:
         # Where `nextcloud_link` points to, or None to return no links.
         self._link_base = link_base.rstrip("/") if link_base else None
+        # "" or "/index.php", None until the server was asked, see `_learn_link_form`.
+        self._link_prefix: str | None = None
+        self._navigation_url = f"{base_url.rstrip('/')}/ocs/v2.php/core/navigation/apps"
         # One lock per note, see `_change_content`.
         self._edit_locks: dict[int, asyncio.Lock] = {}
         # `transport` is only ever given in tests (httpx.MockTransport), to
@@ -118,7 +121,28 @@ class NotesService:
         """
         await self._client.aclose()
 
+    async def _learn_link_form(self) -> None:
+        """Ask the server once whether its own addresses contain `index.php`.
+
+        Tasks and Calendar take both forms. The Notes app opens the newest
+        note instead of the right one if a link has the form that the server
+        does not use itself.
+        """
+        try:
+            response = await self._client.get(
+                self._navigation_url,
+                params={"absolute": "true", "format": "json"},
+                headers={"OCS-APIRequest": "true"},
+            )
+            addresses = {app["id"]: app["href"] for app in response.json()["ocs"]["data"]}
+            self._link_prefix = "/index.php" if "/index.php/" in addresses["notes"] else ""
+        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+            # A link is not worth failing for. The next call asks again.
+            logger.warning("Could not find out how this Nextcloud writes its addresses")
+
     async def _request(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
+        if self._link_base is not None and self._link_prefix is None:
+            await self._learn_link_form()
         try:
             response = await self._client.request(method, path, **kwargs)
         except Exception as exc:
@@ -132,7 +156,8 @@ class NotesService:
     def _with_link(self, note: dict[str, Any]) -> dict[str, Any]:
         """Add the address that opens the note in Nextcloud, if links are turned on."""
         if self._link_base is not None:
-            note["nextcloud_link"] = f"{self._link_base}/index.php/apps/notes/note/{note['id']}"
+            prefix = "/index.php" if self._link_prefix is None else self._link_prefix
+            note["nextcloud_link"] = f"{self._link_base}{prefix}/apps/notes/note/{note['id']}"
         return note
 
     def _row(self, response: httpx.Response) -> dict[str, Any]:

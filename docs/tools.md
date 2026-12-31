@@ -193,7 +193,8 @@ restored with this server.
 
 If `NEXTCLOUD_LINKS` is set, tasks, events, notes and files have a `nextcloud_link`. It opens the
 item in Nextcloud. Clients are also told to use it when they name an item. Links are off by
-default. Items that were just deleted and items in the trash have no link.
+default. Items that were just deleted and items in the trash have no link. The link of a
+repeating event opens its next date.
 
 `NEXTCLOUD_LINKS=1` uses the address in `NEXTCLOUD_BASE_URL`. If the server reaches Nextcloud
 under an internal address, set `NEXTCLOUD_LINKS` to the address that you open in the browser.

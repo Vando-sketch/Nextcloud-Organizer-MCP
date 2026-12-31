@@ -114,6 +114,10 @@ _COLLECTION_CACHE_TTL_SECONDS = 60.0
 # reach (see `_sync_vtimezones`). Matches `_RANGE_MAX`.
 _VTIMEZONE_HORIZON = _RANGE_MAX.date()
 
+# What Nextcloud leaves as it is in the paths it returns, besides letters,
+# digits and "_.-~" (sabre/http, `encodePath`).
+_SABRE_SAFE = "()/:@"
+
 # HTTP statuses that say "the request never reached a decision" rather than
 # "the answer is no": a reverse proxy in front of Nextcloud timing out or
 # dropping the upstream connection. Retrying one of these is the cheapest way
@@ -798,6 +802,19 @@ def _recurrence_marker(prop: Any) -> str:
         return str(prop)
 
 
+def _as_tasks_app_id(name: str) -> str:
+    """Name a list or task file in an address of the Tasks app.
+
+    The app decodes the name once and compares it with the one in the server's
+    answers, which is still encoded, in the spelling of sabre/http's
+    `encodePath`. So the name is spelled like that and then encoded again.
+    """
+    spelled = re.sub(
+        r"%[0-9A-F]{2}", lambda code: code[0].lower(), quote(unquote(name), safe=_SABRE_SAFE)
+    )
+    return quote(spelled, safe="")
+
+
 def _exception_date_specs(fields: mapping.TaskFields | event_mapping.EventFields) -> list[str]:
     return [
         *(fields.exception_dates or ()),
@@ -819,6 +836,41 @@ def _without_exception_dates(fields: _Fields) -> _Fields:
     )
 
 
+def _vtimezone(zone: ZoneInfo) -> Timezone:
+    """The VTIMEZONE of a zone, in a form that Nextcloud's own apps read correctly.
+
+    `icalendar` lists the clock changes in one long RDATE line. The library in
+    Nextcloud's Calendar and Tasks apps (ical.js) reads only the first date of
+    each RDATE line, and leaves out DTSTART if there is any. So an event in
+    another zone than the viewer's was drawn an hour off for half of the year.
+    Here every change gets a line of its own.
+
+    `icalendar` also gives the change to daylight saving time by the clock
+    after it, where RFC 5545 wants the clock before it.
+    """
+    vtimezone = Timezone.from_tzinfo(zone, tzid=zone.key, last_date=_VTIMEZONE_HORIZON)
+    for part in vtimezone.subcomponents:
+        skipped = max(part.TZOFFSETTO - part.TZOFFSETFROM, timedelta(0))
+        more = part.pop("RDATE", None)
+        changes = [part.DTSTART, *(entry.dt for entry in (more.dts if more else []))]
+        changes = [change - skipped for change in changes]
+        part.DTSTART = changes[0]
+        if more:
+            for change in changes:
+                part.add("RDATE", [change])
+    return vtimezone
+
+
+def _is_outdated_vtimezone(component: Any) -> bool:
+    """Whether this is a VTIMEZONE from before 1.0.0, see `_vtimezone`."""
+    if component.name != "VTIMEZONE" or not str(component.get("COMMENT", "")).startswith(
+        "This timezone only works from"
+    ):
+        return False
+    lists = [part["RDATE"] for part in component.subcomponents if "RDATE" in part]
+    return any(not isinstance(dates, list) and len(dates.dts) > 1 for dates in lists)
+
+
 def _sync_vtimezones(vcal: Calendar, component: Any) -> None:
     """Ensure `vcal` has a VTIMEZONE for every IANA zone `component` uses.
 
@@ -828,18 +880,19 @@ def _sync_vtimezones(vcal: Calendar, component: Any) -> None:
     out on the wire as e.g. `DTSTART;TZID=Europe/Berlin:...`. Per RFC 5545
     3.6.5, a TZID referenced like that needs a matching VTIMEZONE component
     in the same VCALENDAR, or other clients can't resolve it - this builds
-    one (via `icalendar.Timezone.from_tzinfo`) for each such zone and adds
-    it to `vcal`, skipping any TZID `vcal` already has (mirroring
-    `export_calendar`'s `seen_tzids` de-dup pattern).
+    one (`_vtimezone`) for each such zone and adds it to `vcal`, skipping any
+    TZID `vcal` already has (mirroring `export_calendar`'s `seen_tzids` de-dup
+    pattern). One that an older version of this server wrote is replaced.
 
     `icalendar` writes the zone's transitions as an explicit RDATE list rather
     than as a recurrence rule, and stops at 2038-01-01 unless told otherwise;
     a client reading such a component applies the last observance it finds to
     every later date, so a weekly event's summer occurrences would come out an
     hour off from 2038 on. The list is therefore generated up to
-    `_VTIMEZONE_HORIZON` instead, at a cost of about 2 KB per written event -
+    `_VTIMEZONE_HORIZON` instead, at a cost of a few KB per written event -
     the same horizon `_RANGE_MAX` already treats as "far enough".
     """
+    vcal.subcomponents = [c for c in vcal.subcomponents if not _is_outdated_vtimezone(c)]
     seen_tzids = {str(c.get("TZID", "")) for c in vcal.subcomponents if c.name == "VTIMEZONE"}
     zones: dict[str, ZoneInfo] = {}
     # "due" is the VTODO counterpart of "dtend": since finding 5.7,
@@ -868,9 +921,7 @@ def _sync_vtimezones(vcal: Calendar, component: Any) -> None:
         # any VEVENT/VTODO already in `vcal` - required by RFC 5545 3.6.5,
         # and `update_events` syncs onto a component already carrying its
         # VEVENT, unlike the empty `vcal` of `_as_ical`.
-        vcal.subcomponents.insert(
-            0, Timezone.from_tzinfo(zone, tzid=tzid, last_date=_VTIMEZONE_HORIZON)
-        )
+        vcal.subcomponents.insert(0, _vtimezone(zone))
         seen_tzids.add(tzid)
 
 
@@ -1560,13 +1611,15 @@ class CalDavService:
 
         The same two forms Nextcloud's unified search links to: the Tasks app
         by calendar and file name, the Calendar app by the base64 form of the
-        object's DAV path.
+        object's DAV path. A repeating event opens at its next date. The app
+        can open a given date too, but answers "Event does not exist" for
+        series that version 0.2.2 wrote, see `_vtimezone`.
         """
         path = urlsplit(url).path
         if kind is _EVENT:
             object_id = quote(base64.b64encode(path.encode()).decode(), safe="")
             return f"{self._link_base}/index.php/apps/calendar/edit/{object_id}"
-        *_, collection, name = path.rstrip("/").split("/")
+        collection, name = (_as_tasks_app_id(part) for part in path.rstrip("/").split("/")[-2:])
         return f"{self._link_base}/index.php/apps/tasks/calendars/{collection}/tasks/{name}"
 
     def _dav_request(

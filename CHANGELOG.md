@@ -175,6 +175,9 @@ name a tool, use this table:
 - An end date in a recurrence (`UNTIL`) works in every form. Some forms hid a repeating
   task from the agenda and kept its dates from being skipped.
 - Repeating tasks are listed with the right dates if their start is in another time zone.
+- Nextcloud's Calendar and Tasks apps drew events and tasks from another time zone up to an
+  hour off for half of the year. Entries written by an older version are corrected the
+  next time this server changes them.
 - All-day events count for your day in every time zone. Before, `list_events` and
   `get_free_busy` could miss one or show it on the day before or after.
 - `append_to_note`, `replace_in_note` and `update_note_section` no longer lose text when
