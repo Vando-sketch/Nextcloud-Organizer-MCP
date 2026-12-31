@@ -5,12 +5,14 @@
 # every keyword-only parameter required in the MCP schema clients see. FastMCP 4
 # no longer does; the schema test in tests/test_server.py still guards it.
 
+import argparse
 import functools
 import inspect
 import logging
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta
+from importlib.metadata import PackageNotFoundError, version
 from typing import Any
 from urllib.parse import urlparse
 
@@ -23,7 +25,7 @@ from starlette.routing import Route
 
 from . import event_mapping, mapping, notes_mapping
 from .caldav_client import CalDavService
-from .config import Settings, is_local_hostname
+from .config import ConfigError, Settings
 from .errors import TaskMcpError
 from .files_client import FilesService
 from .notes_client import NotesService
@@ -234,23 +236,21 @@ async def _call_notes(coro: Any) -> Any:
         raise ToolError("An unexpected internal error occurred.") from exc
 
 
+# claude.ai and claude.com are the web, mobile and Desktop connectors. The
+# loopback names are clients on the user's own computer (Claude Code,
+# mcp-remote), which receive the authorization code on a local port, also when
+# this server is public. The list is not what protects a public server: that is
+# MCP_OAUTH_PASSWORD, which Settings requires there. (D9)
+_DEFAULT_REDIRECT_DOMAINS = ["claude.ai", "claude.com", "localhost", "127.0.0.1"]
+
+
 def _build_auth(settings: Settings) -> PersonalAuthProvider | None:
     """OAuth provider for the HTTP transport; `None` on stdio, which has no endpoint to protect."""
     if settings.transport == "stdio":
         return None
     allowed_redirect_domains = settings.oauth_allowed_redirect_domains
-    if allowed_redirect_domains is None and not is_local_hostname(
-        urlparse(settings.public_base_url).hostname
-    ):
-        # PersonalAuthProvider's own built-in default allow-list includes
-        # "localhost" (see its docstring), which is reasonable for its own
-        # local-dev use case but meaningless - and needlessly widens a
-        # security-relevant list - once PUBLIC_BASE_URL is public: a
-        # redirect_uri claiming host "localhost" can never actually reach the
-        # browser completing a real claude.ai OAuth flow against a public
-        # deployment. Only override when the operator hasn't explicitly set
-        # MCP_OAUTH_ALLOWED_REDIRECT_DOMAINS themselves. (D9)
-        allowed_redirect_domains = ["claude.ai", "claude.com"]
+    if allowed_redirect_domains is None:
+        allowed_redirect_domains = _DEFAULT_REDIRECT_DOMAINS
 
     return PersonalAuthProvider(
         base_url=settings.public_base_url,
@@ -2313,13 +2313,49 @@ def _register_file_tools(
         return await _call_notes(files_svc.search_files(name, path, limit))
 
 
-def main() -> None:
-    """Entry point: read config from the environment and run the configured transport."""
+def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="nextcloud-organizer-mcp",
+        description="MCP server for Nextcloud tasks, calendars, notes and files.",
+        epilog=(
+            "Settings are read from environment variables: NEXTCLOUD_BASE_URL, "
+            "NEXTCLOUD_USERNAME and NEXTCLOUD_APP_PASSWORD always, plus PUBLIC_BASE_URL "
+            "and MCP_OAUTH_PASSWORD for http. Guide: "
+            "https://github.com/Vando-sketch/Nextcloud-Organizer-MCP/blob/main/docs/deployment.md"
+        ),
+    )
+    parser.add_argument(
+        "transport",
+        nargs="?",
+        choices=["stdio", "http"],
+        help=(
+            "stdio: for a client on this machine that starts the server itself. "
+            "http: serve clients over the network. Default: $MCP_TRANSPORT, or http."
+        ),
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {_package_version()}")
+    return parser.parse_args(argv)
+
+
+def _package_version() -> str:
+    try:
+        return version("nextcloud-organizer-mcp")
+    except PackageNotFoundError:  # pragma: no cover - running from a source tree
+        return "unknown"
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    """Entry point: read config from the environment and run the chosen transport."""
+    args = _parse_args(argv)
     # stdout carries the JSON-RPC stream on stdio, so logs must never go there.
     # basicConfig already defaults to stderr; naming it keeps that from
     # regressing silently.
     logging.basicConfig(level=logging.INFO, stream=sys.stderr)
-    settings = Settings.from_env()
+    try:
+        settings = Settings.from_env(transport=args.transport)
+    except ConfigError as exc:
+        print(f"nextcloud-organizer-mcp: {exc}", file=sys.stderr)
+        raise SystemExit(2) from None
     mcp = build_server(settings)
     if settings.transport == "stdio":
         # The client owns this process: it returns when the client closes stdin.
@@ -2335,6 +2371,12 @@ def main() -> None:
         host=settings.host,
         port=settings.port,
         uvicorn_config={"access_log": False},
+        # Without a password this server is for this machine only (Settings
+        # enforces that), so refuse requests for any other host name: a tunnel
+        # pointed at the port, or a web page rebinding its DNS name to
+        # 127.0.0.1. A password-protected server is reached under its public
+        # name, which only the proxy in front of it knows.
+        host_origin_protection=False if settings.oauth_password else "auto",
     )
 
 

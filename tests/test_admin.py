@@ -298,15 +298,15 @@ def test_state_dir_defaults_to_env_var_when_flag_omitted(tmp_path, monkeypatch, 
     assert str(env_dir) in out
 
 
-def test_state_dir_defaults_to_dot_oauth_state_when_flag_and_env_omitted(
-    tmp_path, monkeypatch, capsys
-):
-    monkeypatch.chdir(tmp_path)  # the default is relative to the cwd
+def test_state_dir_defaults_to_the_servers_default(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("MCP_OAUTH_STATE_DIR", raising=False)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg"))
 
     exit_code = admin.main(["list"])
 
     assert exit_code == 0
-    assert ".oauth-state" in capsys.readouterr().out
+    assert str(tmp_path / "xdg/nextcloud-organizer-mcp") in capsys.readouterr().out
 
 
 def test_no_command_is_a_usage_error(capsys):

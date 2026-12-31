@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -12,9 +13,11 @@ _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 _TRANSPORTS = ("http", "stdio")
 
-# The exact placeholder shipped (commented out) in .env.example. If this literal
-# string ever ends up as the configured MCP_OAUTH_PASSWORD, someone copy-pasted
-# the example without generating a real secret - reject it unconditionally
+_LEGACY_OAUTH_STATE_DIR = ".oauth-state"
+
+# The placeholder older versions of .env.example shipped (commented out). If this
+# literal string ever ends up as the configured MCP_OAUTH_PASSWORD, someone
+# copy-pasted the example without generating a real secret - reject it unconditionally
 # (independent of the public/local host gate below), so it can never
 # accidentally satisfy that gate simply by being non-empty. (D1)
 _PLACEHOLDER_OAUTH_PASSWORD = "change-me-to-a-long-random-password"
@@ -89,7 +92,7 @@ class Settings:
             ) from exc
         if self.oauth_password == _PLACEHOLDER_OAUTH_PASSWORD:
             raise ConfigError(
-                "MCP_OAUTH_PASSWORD is set to the placeholder value from "
+                "MCP_OAUTH_PASSWORD is set to the old placeholder value from "
                 "'.env.example' ('change-me-to-a-long-random-password') - generate a "
                 "real secret instead, e.g. with: "
                 'python3 -c "import secrets; print(secrets.token_urlsafe(24))". '
@@ -172,16 +175,19 @@ class Settings:
             )
 
     @classmethod
-    def from_env(cls) -> Settings:
-        """Build settings from environment variables, raising ConfigError if invalid."""
+    def from_env(cls, transport: str | None = None) -> Settings:
+        """Build settings from environment variables, raising ConfigError if invalid.
 
-        def require(name: str) -> str:
-            value = os.environ.get(name, "").strip()
-            if not value:
-                raise ConfigError(f"Missing required environment variable: {name}")
-            return value
-
-        transport = os.environ.get("MCP_TRANSPORT", "").strip().lower() or "http"
+        `transport` is the one chosen on the command line; it wins over
+        MCP_TRANSPORT.
+        """
+        transport = transport or os.environ.get("MCP_TRANSPORT", "").strip().lower() or "http"
+        required = _require_env(
+            "NEXTCLOUD_BASE_URL",
+            "NEXTCLOUD_USERNAME",
+            "NEXTCLOUD_APP_PASSWORD",
+            *(["PUBLIC_BASE_URL"] if transport == "http" else []),
+        )
 
         port_raw = os.environ.get("MCP_PORT", "8000")
         try:
@@ -231,7 +237,7 @@ class Settings:
             os.environ.get("NEXTCLOUD_FILES_ALLOWED_PATHS", "")
         )
 
-        notes_base_url = require("NEXTCLOUD_BASE_URL")
+        notes_base_url = required["NEXTCLOUD_BASE_URL"]
         # A base URL is an origin plus an optional install subdirectory - never
         # a query or fragment. Both are plausible leftovers from copying the URL
         # out of a browser address bar, and appending the DAV path to one
@@ -254,12 +260,12 @@ class Settings:
 
         return cls(
             caldav_url=caldav_url,
-            caldav_username=require("NEXTCLOUD_USERNAME"),
-            caldav_password=require("NEXTCLOUD_APP_PASSWORD"),
+            caldav_username=required["NEXTCLOUD_USERNAME"],
+            caldav_password=required["NEXTCLOUD_APP_PASSWORD"],
             notes_base_url=notes_base_url,
-            public_base_url=require("PUBLIC_BASE_URL") if transport == "http" else "",
+            public_base_url=required.get("PUBLIC_BASE_URL", ""),
             oauth_password=os.environ.get("MCP_OAUTH_PASSWORD", "").strip() or None,
-            oauth_state_dir=os.environ.get("MCP_OAUTH_STATE_DIR", ".oauth-state"),
+            oauth_state_dir=oauth_state_dir_from_env(),
             oauth_allowed_redirect_domains=oauth_allowed_redirect_domains,
             oauth_access_token_expiry_seconds=oauth_access_token_expiry_seconds,
             oauth_refresh_token_expiry_seconds=oauth_refresh_token_expiry_seconds,
@@ -271,6 +277,39 @@ class Settings:
             transport=transport,  # type: ignore[arg-type]  # validated in __post_init__
             files_allowed_paths=files_allowed_paths,
         )
+
+
+def oauth_state_dir_from_env() -> str:
+    """MCP_OAUTH_STATE_DIR, or a fixed directory in the user's home.
+
+    Before 1.0 the default was `.oauth-state` in the working directory, so
+    starting the server from another directory lost every login. An existing one
+    is still used, which keeps the logins of such a setup.
+    """
+    configured = os.environ.get("MCP_OAUTH_STATE_DIR", "").strip()
+    if configured:
+        return configured
+    if Path(_LEGACY_OAUTH_STATE_DIR).is_dir():
+        return _LEGACY_OAUTH_STATE_DIR
+    state_home = os.environ.get("XDG_STATE_HOME", "").strip()
+    base = Path(state_home) if state_home else Path.home() / ".local" / "state"
+    return str(base / "nextcloud-organizer-mcp")
+
+
+def _require_env(*names: str) -> dict[str, str]:
+    """The named variables, or one ConfigError listing every missing one."""
+    values = {name: os.environ.get(name, "").strip() for name in names}
+    missing = [name for name, value in values.items() if not value]
+    if missing:
+        plural = "s" if len(missing) > 1 else ""
+        message = f"Missing required environment variable{plural}: {', '.join(missing)}"
+        if "PUBLIC_BASE_URL" in missing:
+            message += (
+                ". For a client on this machine, run 'nextcloud-organizer-mcp stdio' "
+                "instead, which needs no PUBLIC_BASE_URL"
+            )
+        raise ConfigError(message)
+    return values
 
 
 def parse_files_allowed_paths(raw: str) -> tuple[str, ...]:

@@ -105,6 +105,36 @@ def test_dynamic_client_registration_is_open(app):
     assert "client_id" in response.json()
 
 
+@pytest.mark.parametrize("host", ["localhost", "127.0.0.1"])
+def test_a_client_on_the_users_computer_still_needs_the_password_on_a_public_server(app, host):
+    # Claude Code and mcp-remote receive the code on a local port. The server
+    # accepts that redirect, but issues nothing before the consent page.
+    redirect_uri = f"http://{host}:3118/callback"
+
+    async def scenario():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            registered = await client.post(
+                "/register", json={"client_name": "cli", "redirect_uris": [redirect_uri]}
+            )
+            return await client.get(
+                "/authorize",
+                params={
+                    "client_id": registered.json()["client_id"],
+                    "redirect_uri": redirect_uri,
+                    "response_type": "code",
+                    "code_challenge": "x" * 43,
+                    "code_challenge_method": "S256",
+                },
+            )
+
+    response = _run(scenario())
+    assert response.status_code == 302
+    location = response.headers["location"]
+    assert "/consent?pending=" in location
+    assert "code=" not in location
+
+
 def test_authorize_rejects_disallowed_redirect_domain(app):
     async def scenario():
         transport = httpx.ASGITransport(app=app)
