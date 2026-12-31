@@ -334,11 +334,13 @@ def build_server(
     )
 
     @tool(annotations=_READ_ONLY)
-    async def list_task_lists() -> list[dict[str, str]]:
+    async def list_task_lists() -> list[dict[str, Any]]:
         """List all available Nextcloud task lists.
 
         Returns:
-            A list of {"name": display name, "url": internal CalDAV URL/ID} dicts.
+            A list of {"name": display name, "url": internal CalDAV URL/ID,
+            "read_only": true if tasks in it cannot be changed (null if
+            unknown)} dicts.
         """
         return await _call(caldav_service.list_task_lists)
 
@@ -355,7 +357,7 @@ def build_server(
 
         Returns:
             {"name": display name, "url": internal CalDAV URL/ID} for the new
-            list, in the same shape as one entry of list_task_lists.
+            list.
         """
         return await _call(caldav_service.create_task_list, display_name)
 
@@ -388,7 +390,7 @@ def build_server(
 
         Returns:
             {"name": new display name, "url": internal CalDAV URL/ID} for the
-            renamed list, in the same shape as one entry of list_task_lists.
+            renamed list.
         """
         return await _call(caldav_service.rename_task_list, list_name, new_display_name)
 
@@ -988,7 +990,8 @@ def build_server(
         Returns:
             A list of {"name": display name, "url": internal CalDAV URL/ID,
             "color": "#RRGGBB" color or None, "components": supported
-            component names (e.g. ["VEVENT"])} dicts.
+            component names (e.g. ["VEVENT"]), "read_only": true if events in
+            it cannot be changed (null if unknown)} dicts.
         """
         return await _call(caldav_service.list_calendars)
 

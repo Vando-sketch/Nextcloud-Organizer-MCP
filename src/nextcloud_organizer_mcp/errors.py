@@ -67,6 +67,15 @@ class ObjectMoveError(TaskMcpError):
     """
 
 
+class ReadOnlyCollectionError(TaskMcpError):
+    """Raised when Nextcloud refuses a change to a calendar or task list this
+    account may only read, typically one shared without write access.
+
+    Nextcloud answers such a write with HTTP 404 rather than 403, so it looks
+    like a missing object although nothing is missing.
+    """
+
+
 class CalendarNotFoundError(TaskMcpError):
     """Raised when the requested event calendar does not exist (or supports no VEVENTs)."""
 
