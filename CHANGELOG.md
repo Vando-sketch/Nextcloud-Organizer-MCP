@@ -7,6 +7,14 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-31
+
+### Security
+
+- `pyjwt` 2.15.0 or newer is now required. The Docker image of 1.0.0 contained 2.13.0, which
+  has known security holes. The server does not use the package itself, so they could not be
+  reached through it. New installs with `uvx` or `pip` pick a newer version by themselves.
+
 ## [1.0.0] - 2026-12-31
 
 ### Security
@@ -932,7 +940,8 @@ High-level summary of the work packages from the initial code review:
   read-only `RRULE` surfacing; CalDAV rate-limit backoff; scheduled
   integration-test workflow.
 
-[Unreleased]: https://github.com/Vando-sketch/nextcloud-organizer-mcp/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/Vando-sketch/nextcloud-organizer-mcp/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/Vando-sketch/nextcloud-organizer-mcp/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/Vando-sketch/nextcloud-organizer-mcp/compare/v0.2.2...v1.0.0
 [0.2.2]: https://github.com/Vando-sketch/nextcloud-organizer-mcp/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/Vando-sketch/nextcloud-organizer-mcp/compare/v0.2.0...v0.2.1

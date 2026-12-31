@@ -6,13 +6,13 @@
     "url": "https://github.com/Vando-sketch/Nextcloud-Organizer-MCP",
     "source": "github"
   },
-  "version": "1.0.0",
+  "version": "1.0.1",
   "packages": [
     {
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "nextcloud-organizer-mcp",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"
@@ -44,7 +44,7 @@
     },
     {
       "registryType": "oci",
-      "identifier": "ghcr.io/vando-sketch/nextcloud-organizer-mcp:v1.0.0",
+      "identifier": "ghcr.io/vando-sketch/nextcloud-organizer-mcp:v1.0.1",
       "transport": {
         "type": "streamable-http",
         "url": "http://127.0.0.1:8000/mcp"
