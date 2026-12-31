@@ -61,6 +61,7 @@ outside the server's network is the quickest manual test: valid JSON with your p
 | Cloudflare Tunnel: hostname returns Cloudflare error `1033` or `502` | `cloudflared` is not running or not connected (`systemctl status cloudflared`, `journalctl -u cloudflared`), or the route's service URL does not match where the server listens (`127.0.0.1:8000`) |
 | Cloudflare Tunnel: the hostname does not resolve | The published route was saved with a typed or placeholder domain instead of one picked from the dropdown; check that the route shows a real hostname under your zone |
 | Cloudflare Tunnel: discovery returns HTML, `403` or `503` instead of JSON | A Cloudflare challenge, bot protection or Access policy sits in front of the hostname; check **Security → Events** in the dashboard and [what breaks a tunnel](deployment-advanced.md#cloudflare-tunnel) |
+| Timeout right after turning on Tailscale Funnel | Tailscale is still fetching the certificate. Wait half a minute and try again. |
 | `tailscale funnel` refuses to start | Funnel not enabled for this node in the tailnet admin console (Settings → Funnel) |
 
 ## Redirect allow-list

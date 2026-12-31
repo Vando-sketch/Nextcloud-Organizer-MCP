@@ -175,12 +175,10 @@ Limits compared to a subdomain:
 - **One browser origin.** The consent page shares an origin with Nextcloud, and the
   browser sends Nextcloud's cookies along to `/organizer/` paths. The server ignores
   them, but a subdomain keeps the two apps isolated.
-- **Verification status.** Tested with a local Caddy 2.11.4 over plain HTTP in front of
-  a real Nextcloud 35.0.1 container: the MCP Python SDK 2.2.0 OAuth client found the
-  server from the challenge, passed the consent page under the prefix, and called
-  `list_task_lists` against Nextcloud. Public TLS and the claude.ai connector have not
-  been tested on a subpath; please report results on
-  [#73](https://github.com/Vando-sketch/Nextcloud-Organizer-MCP/issues/73).
+- **Status: works, tested in two parts.** claude.ai connected and used the tools under a
+  path through Tailscale Funnel. Next to a real Nextcloud on the same hostname it was tested
+  with a local Caddy and the MCP Python SDK client, not with claude.ai. Details are in the
+  [verification record](deployment-verification.md#tailscale-funnel-under-a-path-2026-12-31).
 
 ## Cloudflare Tunnel
 

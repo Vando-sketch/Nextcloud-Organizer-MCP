@@ -81,8 +81,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `PUBLIC_BASE_URL=https://cloud.example.com/organizer`, with a Caddy example
   (`examples/Caddyfile.subpath`) (#73). The server now also answers the RFC 8414
   path-aware discovery URLs for such an issuer, which the proxy forwards from
-  the domain root. Tested locally with Caddy and a real Nextcloud container;
-  a public run with claude.ai is still pending. A subdomain stays the
+  the domain root. Tested with claude.ai through Tailscale
+  Funnel, and next to a real Nextcloud with a local Caddy. A subdomain stays the
   recommended setup.
 
 ### Fixed

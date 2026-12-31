@@ -144,9 +144,8 @@ with the tunnel's real topology.
 
 Recipe: [For claude.ai and your phone](deployment.md#2-for-claudeai-and-your-phone). Run steps 1-5 and 8
 from an external network (a phone off Wi-Fi works), and record the Funnel
-status output and the client. Client address handling behind Funnel has not been
-checked: if you run step 7, record which address the server sees and whether
-`FORWARDED_ALLOW_IPS` had to change. In step 6, record whether the client reconnects after
+status output and the client. Client address handling was checked on
+2026-12-31 without Docker; with Docker, record which address the server sees. In step 6, record whether the client reconnects after
 `tailscale funnel` restarts.
 
 ### Local HTTP (no public URL)
@@ -202,10 +201,10 @@ automated result as evidence for the manual columns.
 | Recipe | Automated | Manual: external client | Manual: real Nextcloud read-only call | Manual: restart / reconnect | Manual: distinct client IPs | Manual: streaming |
 |---|---|---|---|---|---|---|
 | Caddy | Passed (local Caddy 2.11.4, CI job `caddy-proxy`) | Pending | Pending | Pending | Pending | Pending |
-| Caddy, path prefix ([subpath recipe](deployment-advanced.md#a-path-on-your-nextcloud-address)) | Passed (local Caddy 2.11.4 with `examples/Caddyfile.subpath`; in-process prefix proxy with the MCP SDK OAuth client) | Pending: no claude.ai run | Passed 2026-10-13 (local Caddy over HTTP, Nextcloud 35.0.1 container, MCP Python SDK 2.2.0 client, `list_task_lists`) | Pending | Pending | Pending |
+| Caddy, path prefix ([subpath recipe](deployment-advanced.md#a-path-on-your-nextcloud-address)) | Passed (local Caddy 2.11.4 with `examples/Caddyfile.subpath`; in-process prefix proxy with the MCP SDK OAuth client) | Not through Caddy; claude.ai passed under a path through Tailscale Funnel ([record](#tailscale-funnel-under-a-path-2026-12-31)) | Passed 2026-10-13 (local Caddy over HTTP, Nextcloud 35.0.1 container, MCP Python SDK 2.2.0 client, `list_task_lists`) | Pending | Pending | Pending |
 | nginx / Traefik / other proxy | None | Pending | Pending | Pending | Pending | Pending |
 | Cloudflare Tunnel | None | Pending: no named tunnel or real Claude client | Passed 2026-09-30 through a quick tunnel with a scripted client | Passed 2026-09-30 (two server restarts, quick tunnel) | Forged headers did not bypass the limit (quick tunnel, one source address) | Failed on quick tunnel (standalone `GET /mcp` not delivered); named tunnel pending |
-| Tailscale Funnel | Shared OAuth tests only | Claude.ai connector and consent flow tested per the README; not recorded with this template | Pending | Pending | Pending | Pending |
+| Tailscale Funnel | Shared OAuth tests only | Passed 2026-12-31 with a claude.ai connector, under a path ([record](#tailscale-funnel-under-a-path-2026-12-31)) | Passed 2026-12-31 (Nextcloud 35.0.1 container) | Passed 2026-12-31 (connector kept working after a server restart) | Passed 2026-12-31 (two source addresses, forged header) | Pending |
 | Local HTTP | Shared OAuth tests and startup rules | `mcp-remote` 0.14.3 passed 2026-09-30; Claude Code 2.1.285 reached "Needs authentication", interactive login not run | Passed 2026-09-30 (`mcp-remote`) | Passed 2026-09-30 (`mcp-remote` reconnected after a restart) | n/a | n/a |
 | stdio | Passed (`tests/test_stdio.py`, real process over pipes) | Claude Code 2.1.316 connected 2026-12-31 with the documented command; Claude Desktop and MCP Inspector not run | Passed (opt-in `tests/test_integration.py`; `list_task_lists` on Nextcloud 35.0.1 on 2026-12-31 with the FastMCP client) | n/a | n/a | n/a |
 
@@ -289,6 +288,31 @@ With `mcp-remote`: discovery, registration and authorization completed without a
 page (redirect `http://localhost:12570/oauth/callback`), a `list_task_lists` call returned
 the Nextcloud task lists, and after a server restart the client reconnected without
 authorizing again (tokens persist in `MCP_OAUTH_STATE_DIR`).
+
+### Tailscale Funnel under a path, 2026-12-31
+
+- Server: `dev` at `d1accf3` on Linux, bound to `127.0.0.1`, with
+  `PUBLIC_BASE_URL=https://<hostname>.<tailnet>.ts.net/organizer`.
+- Funnel (Tailscale 1.106.6) with one path rule for `/organizer`, which strips the prefix,
+  and one for each of the three root-level discovery paths, which keeps them.
+- Nextcloud: a disposable 35.0.1 container with test data only.
+- Client: a custom connector added on claude.ai, with the password entered on the consent
+  page. The tools were called from a Claude Code session that uses this connector.
+
+| Check | Result |
+|---|---|
+| Public discovery, `401` challenge and consent page under the prefix | Passed |
+| Connector registration and consent from claude.ai | Passed |
+| `list_task_lists`, `list_calendars`, `get_agenda` | Passed, matching the data in Nextcloud |
+| Create, complete and delete a task; create and delete a recurring event | Passed |
+| Same connector after a server restart, without a new login | Passed |
+| Wrong passwords from one public address, with a different forged `X-Forwarded-For` each time | Blocked with `429` after ten; the server logged the real public address |
+| Password page from a second address (through the tailnet) at that moment | Not blocked |
+
+Not tested: long-lived event streams, and Nextcloud on the same hostname. The latter is
+covered by the local Caddy run from 2026-10-13. The first request after turning Funnel on
+took 13 seconds, because Tailscale fetched the certificate; `nextcloud-organizer-mcp-doctor`
+reported a timeout during that time.
 
 ### Public deployment
 
