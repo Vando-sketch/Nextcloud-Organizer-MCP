@@ -1,7 +1,7 @@
 # Serve MCP under a path prefix on the existing Nextcloud hostname:
 # https://cloud.example.com/organizer, connector URL
 # https://cloud.example.com/organizer/mcp. Prefer a dedicated subdomain
-# (examples/Caddyfile) when you can add one; see docs/deployment.md.
+# (examples/Caddyfile) when you can add one; see docs/deployment-advanced.md.
 #
 # MCP runs on the same host network with:
 # PUBLIC_BASE_URL=https://cloud.example.com/organizer

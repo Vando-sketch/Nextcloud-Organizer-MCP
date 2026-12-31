@@ -9,9 +9,29 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
-- Locked `dnspython` updated to 2.9.2 on Python 3.11 and newer (CVE-2026-128089,
-  CVE-2026-114605), which includes the Docker image. There is no fixed version for
-  Python 3.10, so installs on 3.10 stay on 2.8.0.
+- `dnspython` 2.9.2 or newer is now required (CVE-2026-128089, CVE-2026-114605).
+- `nextcloud-organizer-mcp-admin revoke` now takes effect on a running server.
+  Until now the server kept accepting the revoked token until it was restarted,
+  and the next login or renewal wrote it back to the file. **If you revoked a
+  token on an older version, check with `list` that it is gone.**
+- A server without a password refuses requests for any host name that is not local.
+  This stops web pages that rebind their name to `127.0.0.1`, and tunnels pointed at
+  the server by mistake, unless they rewrite the host name.
+
+### Changed
+
+- **Python 3.11 or newer is required.** There is no fixed `dnspython` for 3.10.
+- Clients on your own computer, such as Claude Code and `mcp-remote`, can log in to
+  a public server without changing a setting: `localhost` and `127.0.0.1` are now
+  in the default of `MCP_OAUTH_ALLOWED_REDIRECT_DOMAINS`. The password is still
+  required.
+- Logins are stored in `~/.local/state/nextcloud-organizer-mcp` unless
+  `MCP_OAUTH_STATE_DIR` is set, no longer in the directory the server was started
+  from. An `.oauth-state` directory found there is still used.
+- The documentation for running the server is now a short
+  [setup guide](docs/deployment.md) with three ways to do it. Everything else moved
+  to [other setups](docs/deployment-advanced.md) and
+  [troubleshooting](docs/troubleshooting.md).
 
 ### Added
 
@@ -23,11 +43,12 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   checked against that allow-list before any request. See
   [docs/tools.md](docs/tools.md#files).
 - Native stdio transport for clients on the same machine (Claude Desktop, Claude
-  Code, MCP Inspector): set `MCP_TRANSPORT=stdio` and the client starts the server as
-  a child process. It needs no `PUBLIC_BASE_URL`, OAuth setup, port or `mcp-remote`,
+  Code, MCP Inspector): the client runs `nextcloud-organizer-mcp stdio` (or sets
+  `MCP_TRANSPORT=stdio`) and starts the server as a child process. It needs no `PUBLIC_BASE_URL`, OAuth setup, port or `mcp-remote`,
   and exits when the client closes stdin. The default stays `http`, so existing
   deployments are unchanged. See the
-  [deployment guide](docs/deployment.md#native-stdio-transport).
+  [setup guide](docs/deployment.md#1-on-your-computer).
+- `--help` and `--version` for `nextcloud-organizer-mcp`.
 - Caddy deployment recipe for a dedicated MCP hostname alongside an existing
   Nextcloud proxy, with forwarded-header trust, streaming, logging guidance,
   and a shared deployment verification checklist. The Caddy recipe filters
@@ -55,7 +76,7 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   challenge, another login layer, an unreachable backend) with a fix, and exits
   non-zero on failure. Read-only and unauthenticated; a pass does not prove that
   OAuth consent or Nextcloud access work (#74). See
-  [Run the deployment check](docs/deployment.md#run-the-deployment-check).
+  [Run the deployment check](docs/troubleshooting.md#run-the-deployment-check).
 - Deployment under a path prefix next to Nextcloud, for example
   `PUBLIC_BASE_URL=https://cloud.example.com/organizer`, with a Caddy example
   (`examples/Caddyfile.subpath`) (#73). The server now also answers the RFC 8414
@@ -66,6 +87,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- Missing settings are reported in one line that names all of them, instead of a
+  traceback that names the first.
 - Deleting a task or event from a calendar shared read-only no longer reports
   success (#107). Nextcloud refuses such a delete with HTTP 404, which was taken
   for "already gone". `delete_task`, `delete_tasks`, `delete_event` and

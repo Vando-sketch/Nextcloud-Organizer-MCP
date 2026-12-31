@@ -14,7 +14,7 @@
 }
 
 # Add this site to your existing Caddyfile; retain the Nextcloud site block.
-# DNS must point this hostname at Caddy; see docs/deployment.md for TLS setup.
+# DNS must point this hostname at Caddy; see docs/deployment-advanced.md for TLS setup.
 # MCP runs on the same host network with:
 # PUBLIC_BASE_URL=https://organizer.example.com
 # MCP_HOST=127.0.0.1 MCP_PORT=8000 FORWARDED_ALLOW_IPS=127.0.0.1

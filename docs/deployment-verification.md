@@ -118,7 +118,8 @@ run, and mark steps that do not apply as "n/a" rather than deleting them.
 
 ### Caddy and other existing reverse proxies
 
-Recipe: [4a](deployment.md#4a-expose-via-caddy-or-an-existing-proxy). Run all
+Recipe: [On your own domain](deployment.md#3-on-your-own-domain) and
+[What the proxy must do](deployment-advanced.md#what-the-proxy-must-do). Run all
 nine steps from an external network. Record the proxy name and version, every
 hop (CDN, second proxy) with its trust setting, `FORWARDED_ALLOW_IPS`, and the
 redacted virtual host. Steps 6 and 7 are the ones a local fixture cannot cover:
@@ -129,7 +130,7 @@ buffering and timeout directives before a copyable recipe is published.
 
 ### Cloudflare Tunnel
 
-Recipe: [4c](deployment.md#4c-alternative-cloudflare-tunnel). Use a **named**
+Recipe: [Cloudflare Tunnel](deployment-advanced.md#cloudflare-tunnel). Use a **named**
 tunnel with a hostname in your own zone (quick tunnels do not stream events).
 Run all nine steps, and additionally record: `cloudflared` version and whether
 it runs on the MCP host, the Cloudflare plan, Bot Fight Mode / Super Bot Fight
@@ -141,7 +142,7 @@ with the tunnel's real topology.
 
 ### Tailscale Funnel
 
-Recipe: [4b](deployment.md#4b-expose-via-tailscale-funnel). Run steps 1-5 and 8
+Recipe: [For claude.ai and your phone](deployment.md#2-for-claudeai-and-your-phone). Run steps 1-5 and 8
 from an external network (a phone off Wi-Fi works), and record the Funnel
 status output and the client. Client address handling behind Funnel has not been
 checked: if you run step 7, record which address the server sees and whether
@@ -150,7 +151,7 @@ checked: if you run step 7, record which address the server sees and whether
 
 ### Local HTTP (no public URL)
 
-Recipe: [Local-only use](deployment.md#local-only-use-no-public-url). Run the
+Recipe: [Local HTTP server](deployment-advanced.md#local-http-server). Run the
 checklist on the client machine. Steps 2 (DNS/TLS), 6 (proxy deadlines) and 7
 (client IPs) are n/a. Step 3 covers `http://127.0.0.1:8000` discovery, step 4
 the consent-free authorization (verify it redirects to an allowed redirect
@@ -160,7 +161,7 @@ set.
 
 ### Native stdio
 
-Recipe: [Native stdio transport](deployment.md#native-stdio-transport). No
+Recipe: [On your computer](deployment.md#1-on-your-computer). No
 URL, proxy or OAuth: steps 2-4 and 6-7 are n/a. Record the client and its
 configuration (without the app password), then check that the client lists the
 tools (step 1 plus tool discovery), a read-only call returns real Nextcloud
@@ -201,15 +202,14 @@ automated result as evidence for the manual columns.
 | Recipe | Automated | Manual: external client | Manual: real Nextcloud read-only call | Manual: restart / reconnect | Manual: distinct client IPs | Manual: streaming |
 |---|---|---|---|---|---|---|
 | Caddy | Passed (local Caddy 2.11.4, CI job `caddy-proxy`) | Pending | Pending | Pending | Pending | Pending |
-| Caddy, path prefix ([subpath recipe](deployment.md#serve-under-a-path-on-the-nextcloud-hostname)) | Passed (local Caddy 2.11.4 with `examples/Caddyfile.subpath`; in-process prefix proxy with the MCP SDK OAuth client) | Pending: no claude.ai run | Passed 2026-10-13 (local Caddy over HTTP, Nextcloud 35.0.1 container, MCP Python SDK 2.2.0 client, `list_task_lists`) | Pending | Pending | Pending |
+| Caddy, path prefix ([subpath recipe](deployment-advanced.md#a-path-on-your-nextcloud-address)) | Passed (local Caddy 2.11.4 with `examples/Caddyfile.subpath`; in-process prefix proxy with the MCP SDK OAuth client) | Pending: no claude.ai run | Passed 2026-10-13 (local Caddy over HTTP, Nextcloud 35.0.1 container, MCP Python SDK 2.2.0 client, `list_task_lists`) | Pending | Pending | Pending |
 | nginx / Traefik / other proxy | None | Pending | Pending | Pending | Pending | Pending |
 | Cloudflare Tunnel | None | Pending: no named tunnel or real Claude client | Passed 2026-09-30 through a quick tunnel with a scripted client | Passed 2026-09-30 (two server restarts, quick tunnel) | Forged headers did not bypass the limit (quick tunnel, one source address) | Failed on quick tunnel (standalone `GET /mcp` not delivered); named tunnel pending |
 | Tailscale Funnel | Shared OAuth tests only | Claude.ai connector and consent flow tested per the README; not recorded with this template | Pending | Pending | Pending | Pending |
 | Local HTTP | Shared OAuth tests and startup rules | `mcp-remote` 0.14.3 passed 2026-09-30; Claude Code 2.1.285 reached "Needs authentication", interactive login not run | Passed 2026-09-30 (`mcp-remote`) | Passed 2026-09-30 (`mcp-remote` reconnected after a restart) | n/a | n/a |
-| stdio | Passed (`tests/test_stdio.py`, real process over pipes) | Not run for Claude Desktop, Claude Code or MCP Inspector | Passed (opt-in `tests/test_integration.py`) | n/a | n/a | n/a |
+| stdio | Passed (`tests/test_stdio.py`, real process over pipes) | Claude Code 2.1.316 connected 2026-12-31 with the documented command; Claude Desktop and MCP Inspector not run | Passed (opt-in `tests/test_integration.py`; `list_task_lists` on Nextcloud 35.0.1 on 2026-12-31 with the FastMCP client) | n/a | n/a | n/a |
 
-Details for the manual rows are in [deployment.md](deployment.md): Cloudflare
-under "What has and has not been tested", local HTTP under "Verified setup".
+Details for the manual rows are in the [verification record](#verification-record).
 
 ## Verification record
 
@@ -245,6 +245,50 @@ long-lived stream duration, or a real client's reconnect logic.
 An upstream-failure probe confirmed that Caddy's unfiltered runtime error logs
 include request URI and `Referer` values. The documented filter removed disposable
 OAuth markers from both fields while preserving the `502` error log.
+
+### Cloudflare quick tunnel, 2026-09-30
+
+Tested on 2026-09-30 with `nextcloud-organizer-mcp` 0.2.1, `cloudflared` 2026.9.3 on
+Debian 12 (Linux amd64) and a Cloudflare **free** plan with Bot Fight Mode off. The tests
+used a **quick tunnel** and a scripted OAuth client (Python `httpx`), not a real Claude
+client, against a real Nextcloud instance:
+
+| Check | Result |
+|---|---|
+| OAuth discovery (`/.well-known/oauth-protected-resource/mcp`, `/.well-known/oauth-authorization-server`) advertises the public `https://` URLs | Passed |
+| `POST /mcp` without a token returns `401` with `WWW-Authenticate: Bearer resource_metadata=...` | Passed |
+| Dynamic Client Registration, `/authorize`, consent page, `/token` with PKCE | Passed |
+| Read-only tool call (`list_task_lists`) over `POST /mcp` against real Nextcloud | Passed |
+| Issued token still valid after two server restarts (persistent `MCP_OAUTH_STATE_DIR`) | Passed |
+| Cloudflare challenge or HTML page in front of any OAuth or MCP endpoint | None seen (free plan, Bot Fight Mode off, default settings, scripted client) |
+| Forged `X-Forwarded-For` and `X-Real-IP` do not bypass the consent rate limit; the server logged the real client address | Passed |
+| A client-sent `CF-Connecting-IP` header | Rejected by Cloudflare itself with `403 error code: 1000` before it reaches the server |
+| Standalone `GET /mcp` event stream | **Not delivered** through the quick tunnel: no headers for 15 s, no `: ping` events in 200 s. The server sends a keep-alive comment every 15 s when reached directly. Request/response calls were not affected. |
+
+Not tested: a **named tunnel** with a stable hostname (only its connection and
+dashboard-delivered route config were observed), the real Claude.ai or Claude Desktop
+connector, Cloudflare Access, **Bot Fight Mode or Super Bot Fight Mode enabled**, WAF
+rules, caching rules, tool calls that run longer than 100 seconds, and `cloudflared` on a
+separate host. Cloudflare closes idle proxied connections after about 100 seconds, which
+the server's 15-second keep-alive should stay under, but this was not confirmed through a
+named tunnel.
+
+### Local HTTP, 2026-09-30
+
+Tested on 2026-09-30 against a real Nextcloud (CalDAV over HTTPS, app password), with
+the server started as above from this repository:
+
+| Component | Version |
+|---|---|
+| Server | 0.2.1, FastMCP 4.0.10, Python 3.12.13 |
+| `mcp-remote` | 0.14.3 (`npx -y mcp-remote@0.14.3 http://127.0.0.1:8000/mcp`, no `--allow-http` needed for `127.0.0.1`) |
+| Node.js | 26.4.0 |
+| Claude Code | 2.1.285 (server added and reported `Needs authentication`; interactive `/mcp` login not run) |
+
+With `mcp-remote`: discovery, registration and authorization completed without a consent
+page (redirect `http://localhost:12570/oauth/callback`), a `list_task_lists` call returned
+the Nextcloud task lists, and after a server restart the client reconnected without
+authorizing again (tokens persist in `MCP_OAUTH_STATE_DIR`).
 
 ### Public deployment
 

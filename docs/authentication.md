@@ -20,10 +20,9 @@ registration endpoints once the server is public:
   never has to actually control a listed domain (e.g. `claude.ai`) to pass this check -
   it only has to *claim* a matching `redirect_uri` when calling `/authorize`, and the
   authorization code comes back directly in that same HTTP response. Configurable via
-  `MCP_OAUTH_ALLOWED_REDIRECT_DOMAINS`; when unset and `PUBLIC_BASE_URL` isn't local, the
-  server also drops `localhost` from the vendored default allow-list (a `localhost`
-  entry can never be reached by a real OAuth redirect on a public deployment anyway) -
-  but don't rely on this list alone either way.
+  `MCP_OAUTH_ALLOWED_REDIRECT_DOMAINS`. The default is `claude.ai`, `claude.com`,
+  `localhost` and `127.0.0.1`: the last two are for clients on your own computer, such as
+  Claude Code, which receive the code on a local port.
 - **`MCP_OAUTH_PASSWORD` is the actual security gate**, and is required (the server
   refuses to start without it) whenever `PUBLIC_BASE_URL` isn't `localhost`/`127.0.0.1`,
   or `MCP_HOST` is bound to a non-local address (e.g. `0.0.0.0` - a stale localhost
@@ -34,14 +33,18 @@ registration endpoints once the server is public:
   browser to `/consent`, which asks for the password before any authorization code is
   minted. The comparison is constant-time (`secrets.compare_digest`), and the form is
   rate-limited (max 5 wrong attempts per pending key, max 10 failures per client IP per
-  15 minutes) since it is a publicly reachable password prompt. The placeholder value
-  shipped (commented out) in `.env.example` is rejected outright if left in place.
+  15 minutes) since it is a publicly reachable password prompt. The placeholder that
+  older versions of `.env.example` contained is rejected outright.
 - For same-machine clients, `MCP_OAUTH_PASSWORD` may be omitted when both
   `PUBLIC_BASE_URL` and `MCP_HOST` are loopback; OAuth itself stays on and only the
-  consent page is skipped. See [Local-only use](deployment.md#local-only-use-no-public-url).
+  consent page is skipped. Such a server refuses requests for any other host name, which
+  stops a tunnel that was pointed at it by mistake, unless the tunnel rewrites the host
+  name. See
+  [Local HTTP server](deployment-advanced.md#local-http-server).
 - **Access tokens are opaque random strings** (not JWTs with inspectable claims) and are
-  persisted to `MCP_OAUTH_STATE_DIR` (default `.oauth-state/oauth_tokens.json`, gitignored)
-  so they survive server restarts.
+  kept in `oauth_tokens.json` in `MCP_OAUTH_STATE_DIR`, so they survive server restarts.
+  The default is `~/.local/state/nextcloud-organizer-mcp`; an `.oauth-state` directory
+  from an older version in the working directory is still used.
 - The `/mcp` endpoint itself rejects any request without a valid `Authorization: Bearer
   <access-token>` header before any tool or CalDAV logic runs.
 - The server disables Uvicorn's default HTTP access log (`uvicorn_config={"access_log":
@@ -54,9 +57,9 @@ registration endpoints once the server is public:
   Configure the proxy to discard spoofed forwarding headers and Uvicorn to trust
   only the proxy peer. Audit the proxy's own logging for OAuth query parameters;
   disabling Uvicorn access logs does not disable proxy logs. See the
-  [Caddy deployment recipe](deployment.md#4a-expose-via-caddy-or-an-existing-proxy).
+  [proxy requirements](deployment-advanced.md#what-the-proxy-must-do).
 
-**Local security patches.** The vendored `PersonalAuthProvider` carries five fixes for
+**Local security patches.** The vendored `PersonalAuthProvider` carries eight fixes for
 upstream issues found while building this integration, all confirmed by live
 reproduction against a running instance, not just by reading the code - see the "LOCAL
 PATCHES" note at the top of [`personal_auth.py`](../src/nextcloud_organizer_mcp/personal_auth.py)
@@ -79,16 +82,16 @@ OAuth flow, which is what upstream's `state` trick was trying to approximate.
 ## Registering the connector in Claude
 
 Once the server is running and reachable at `PUBLIC_BASE_URL` (see the
-[deployment guide](deployment.md) for Caddy, an existing proxy, or Tailscale Funnel):
+[setup guide](deployment.md)):
 
-1. In Claude.ai (or Cowork/Desktop): **Settings → Connectors → Add custom connector**.
+1. In claude.ai: **Settings → Connectors → Add custom connector**.
 2. **URL:** `<PUBLIC_BASE_URL>/mcp`, e.g. `https://your-host.your-tailnet.ts.net/mcp`.
 3. Leave any Client ID / Client Secret fields blank - Dynamic Client Registration handles
    this automatically; there's nothing to copy from the server.
 4. Save. Claude opens the OAuth authorization flow in a browser, which lands on this
    server's consent page - enter your `MCP_OAUTH_PASSWORD` there and the connector is
-   authenticated (synced automatically to Claude mobile).
+   authenticated. It then also appears in Claude mobile, Cowork and Claude Desktop.
 
-Claude Desktop (no native remote-connector UI yet) instead uses the
-[`mcp-remote`](https://github.com/geelen/mcp-remote) bridge in `claude_desktop_config.json`
-- see the [deployment guide](deployment.md#5-connect-claude) for the exact config.
+Claude Code connects by itself, see
+[Connect Claude](deployment.md#connect-claude). A client on the same computer as the server
+needs none of this: it can [start the server itself](deployment.md#1-on-your-computer).
