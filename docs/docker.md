@@ -1,7 +1,8 @@
 # Running in Docker
 
-A container image is published to GitHub Container Registry for `linux/amd64` and
-`linux/arm64`:
+Each release from 1.0.0 on publishes a container image to GitHub Container Registry for
+`linux/amd64` and `linux/arm64`. This page has the details; the
+[setup guide](deployment.md) has the steps from start to finish.
 
 ```
 ghcr.io/vando-sketch/nextcloud-organizer-mcp
@@ -23,12 +24,14 @@ your account password).
 ```bash
 curl -LO https://raw.githubusercontent.com/Vando-sketch/Nextcloud-Organizer-MCP/main/compose.yaml
 curl -L https://raw.githubusercontent.com/Vando-sketch/Nextcloud-Organizer-MCP/main/.env.example -o .env
+chmod 600 .env
 ```
 
-Edit `.env`: set `NEXTCLOUD_BASE_URL`, `NEXTCLOUD_USERNAME`, `NEXTCLOUD_APP_PASSWORD`,
-`PUBLIC_BASE_URL` (the public HTTPS URL clients use) and `MCP_OAUTH_PASSWORD` (uncomment
-it; generate a value with `python3 -c "import secrets; print(secrets.token_urlsafe(24))"`).
-Then:
+Fill in the five required values at the top of `.env`: `NEXTCLOUD_BASE_URL`,
+`NEXTCLOUD_USERNAME`, `NEXTCLOUD_APP_PASSWORD`, `PUBLIC_BASE_URL` (the public HTTPS URL
+clients use) and `MCP_OAUTH_PASSWORD` (generate it with
+`python3 -c "import secrets; print(secrets.token_urlsafe(24))"`). Put a value that contains
+`$` in single quotes. Then:
 
 ```bash
 docker compose up -d
@@ -54,12 +57,14 @@ docker run -d --name nextcloud-organizer-mcp --restart unless-stopped \
   -e NEXTCLOUD_BASE_URL=https://cloud.example.com \
   -e NEXTCLOUD_USERNAME=your-username \
   -e NEXTCLOUD_APP_PASSWORD=your-app-password \
-  -e PUBLIC_BASE_URL=https://mcp.example.com \
+  -e PUBLIC_BASE_URL=https://organizer.example.com \
   -e MCP_OAUTH_PASSWORD=a-long-random-password \
+  -e FORWARDED_ALLOW_IPS=172.17.0.1 \
   ghcr.io/vando-sketch/nextcloud-organizer-mcp:latest
 ```
 
-Prefer `--env-file .env` to `-e` flags for the secrets, so they stay out of your shell
+`172.17.0.1` is the usual address of the Docker host on the default network, see
+[Wrong passwords are counted per visitor](#things-to-know). Prefer `--env-file .env` to `-e` flags for the secrets, so they stay out of your shell
 history.
 
 ## Things to know
@@ -68,6 +73,15 @@ history.
 counts as a non-local bind, so it refuses to start without `MCP_OAUTH_PASSWORD` even if
 `PUBLIC_BASE_URL` is `http://127.0.0.1:8000`. That is intended: see
 [Authentication](authentication.md).
+
+**Wrong passwords are counted per visitor.** The consent page blocks an address after ten
+wrong passwords. Your proxy or tunnel tells the server the visitor's address, and the server
+believes it only from `FORWARDED_ALLOW_IPS`. `compose.yaml` gives its network a fixed range
+and trusts the Docker host in it (`10.213.45.1`), which fits a proxy or tunnel running on
+the host. If the range clashes with a network of yours, change both. If the address does not
+match, for example with Docker Desktop, which can use another one, logging in still works,
+but all visitors are counted together, so a stranger's attempts can lock you out for
+15 minutes.
 
 **Persisting OAuth state.** Client registrations and tokens (`oauth_tokens.json`) live in
 `/data`. Mount a volume there, as both commands above do; without it, every connected
@@ -96,14 +110,16 @@ The server does not terminate TLS, and `PUBLIC_BASE_URL` must match the URL clie
 scheme included. Publish the port on the Docker host (loopback by default) and put one of
 these in front:
 
-- **Tailscale Funnel** on the host, as in the [deployment guide](deployment.md#4b-expose-via-tailscale-funnel):
+- **Tailscale Funnel** on the host, as in the [setup guide](deployment.md#2-for-claudeai-and-your-phone):
   `tailscale funnel --bg 8000`.
 - **A reverse proxy** you already run (Caddy, nginx, Traefik) proxying your HTTPS host name
-  to `127.0.0.1:8000`. Caddy needs one line: `mcp.example.com { reverse_proxy 127.0.0.1:8000 }`.
-- **A tunnel** such as Cloudflare Tunnel pointing at `http://127.0.0.1:8000`.
+  to `127.0.0.1:8000`, see [On your own domain](deployment.md#3-on-your-own-domain).
+- **A tunnel** such as [Cloudflare Tunnel](deployment-advanced.md#cloudflare-tunnel)
+  pointing at `http://127.0.0.1:8000`.
 
 If the proxy runs in another container on the same Compose network, drop the `ports:`
-entry and proxy to `nextcloud-organizer-mcp:8000` instead.
+entry, proxy to `nextcloud-organizer-mcp:8000`, and set `FORWARDED_ALLOW_IPS` to that
+container's address.
 
 ## Managing issued tokens
 
@@ -115,9 +131,9 @@ docker compose exec nextcloud-organizer-mcp nextcloud-organizer-mcp-admin --stat
 ```
 
 With `docker run`, use `docker exec nextcloud-organizer-mcp …` instead. See
-[Managing issued OAuth tokens](deployment.md#managing-issued-oauth-tokens).
+[See and end logins](deployment.md#see-and-end-logins).
 
-The [deployment check](deployment.md#run-the-deployment-check) is in the image too.
+The [deployment check](troubleshooting.md#run-the-deployment-check) is in the image too.
 Run it from a machine outside the server's network:
 
 ```bash

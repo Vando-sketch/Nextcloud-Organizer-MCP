@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from nextcloud_organizer_mcp.config import ConfigError, Settings
+from nextcloud_organizer_mcp.config import ConfigError, Settings, oauth_state_dir_from_env
 
 #: Every variable `Settings.from_env()` (and `default_timezone_from_env`) reads.
 _CONFIG_ENV_VARS = (
@@ -484,8 +484,11 @@ def test_from_env_empty_string_domain_csv_yields_empty_list_not_none(
 # --- Settings.from_env(): remaining defaults (E1) ---
 
 
-def test_from_env_defaults(monkeypatch: pytest.MonkeyPatch):
+def test_from_env_defaults(monkeypatch: pytest.MonkeyPatch, tmp_path):
     _set_required_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("XDG_STATE_HOME", raising=False)
     for var in (
         "MCP_OAUTH_PASSWORD",
         "MCP_OAUTH_STATE_DIR",
@@ -496,9 +499,26 @@ def test_from_env_defaults(monkeypatch: pytest.MonkeyPatch):
 
     settings = Settings.from_env()
     assert settings.oauth_password is None
-    assert settings.oauth_state_dir == ".oauth-state"
+    assert settings.oauth_state_dir == str(tmp_path / "home/.local/state/nextcloud-organizer-mcp")
     assert settings.host == "127.0.0.1"
     assert settings.allow_insecure_http is False
+
+
+def test_state_dir_default_follows_xdg_state_home(monkeypatch: pytest.MonkeyPatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MCP_OAUTH_STATE_DIR", "")
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg"))
+    assert oauth_state_dir_from_env() == str(tmp_path / "xdg/nextcloud-organizer-mcp")
+
+
+def test_state_dir_default_keeps_an_existing_oauth_state_directory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+):
+    # Default before 1.0. Ignoring it would log out every client on the update.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("MCP_OAUTH_STATE_DIR", raising=False)
+    (tmp_path / ".oauth-state").mkdir()
+    assert oauth_state_dir_from_env() == ".oauth-state"
 
 
 def test_from_env_reads_oauth_password_and_strips_whitespace(monkeypatch: pytest.MonkeyPatch):

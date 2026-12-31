@@ -97,4 +97,19 @@ echo "7. Admin CLI works through docker exec"
 docker exec "$container" nextcloud-organizer-mcp-admin --state-dir /data list >/dev/null \
   || fail "nextcloud-organizer-mcp-admin failed"
 
+echo "8. compose.yaml: starts, and the login limit counts visitors behind the host's proxy separately"
+docker rm -f "$container" >/dev/null
+compose_image="ghcr.io/vando-sketch/nextcloud-organizer-mcp:latest"
+docker tag "$image" "$compose_image"
+compose() {
+  NEXTCLOUD_BASE_URL=https://cloud.invalid NEXTCLOUD_USERNAME=smoke \
+    NEXTCLOUD_APP_PASSWORD="$app_password" PUBLIC_BASE_URL=https://mcp.example.com \
+    MCP_OAUTH_PASSWORD="$password" HOST_PORT="$port" \
+    docker compose -f "$(dirname "$0")/../compose.yaml" -p "nom-smoke-${suffix}" "$@"
+}
+trap 'compose down -v >/dev/null 2>&1 || true; cleanup' EXIT
+compose up -d --pull never --wait || { compose logs >&2; fail "docker compose up failed"; }
+python3 "$(dirname "$0")/check-login-limit.py" "http://127.0.0.1:${port}" \
+  || fail "the login limit does not tell visitors apart"
+
 echo "Docker smoke test passed."

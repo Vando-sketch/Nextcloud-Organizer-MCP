@@ -1889,12 +1889,9 @@ def test_concurrent_tool_calls_do_not_block_each_other(tools, fake_service):
 
 # --- Redirect-domain allow-list defaults (D9) ---
 #
-# PersonalAuthProvider's own vendored default allow-list is
-# ["claude.ai", "claude.com", "localhost"]. build_server overrides that
-# default (only when the operator hasn't set MCP_OAUTH_ALLOWED_REDIRECT_DOMAINS
-# themselves) to drop "localhost" once PUBLIC_BASE_URL is not local, since a
-# "localhost" entry can never be reached by a real OAuth redirect against a
-# public deployment.
+# Claude's own domains plus loopback, on public servers too: Claude Code and
+# mcp-remote run on the user's computer and receive the code on a local port.
+# On a public server MCP_OAUTH_PASSWORD is the gate, not this list.
 
 
 def _allowed_redirect_domains(mcp) -> list[str]:
@@ -1906,16 +1903,17 @@ def _allowed_redirect_domains(mcp) -> list[str]:
     return mcp.auth.allowed_redirect_domains
 
 
-def test_build_server_drops_localhost_when_public_base_url_is_public(settings, fake_service):
+def test_build_server_allows_claude_and_loopback_redirects_on_a_public_server(
+    settings, fake_service
+):
     # The `settings` fixture already uses a non-local public_base_url and leaves
     # oauth_allowed_redirect_domains unset (None).
     assert settings.oauth_allowed_redirect_domains is None
     mcp = build_server(settings, service=fake_service)
-    assert _allowed_redirect_domains(mcp) == ["claude.ai", "claude.com"]
-    assert "localhost" not in _allowed_redirect_domains(mcp)
+    assert _allowed_redirect_domains(mcp) == ["claude.ai", "claude.com", "localhost", "127.0.0.1"]
 
 
-def test_build_server_keeps_vendored_default_when_public_base_url_is_local(fake_service, tmp_path):
+def test_build_server_allows_the_same_redirects_on_a_local_server(fake_service, tmp_path):
     local_settings = Settings(
         caldav_url="https://cloud.example.com/remote.php/dav/",
         caldav_username="testuser",
@@ -1930,7 +1928,7 @@ def test_build_server_keeps_vendored_default_when_public_base_url_is_local(fake_
         port=8000,
     )
     mcp = build_server(local_settings, service=fake_service)
-    assert _allowed_redirect_domains(mcp) == ["claude.ai", "claude.com", "localhost"]
+    assert _allowed_redirect_domains(mcp) == ["claude.ai", "claude.com", "localhost", "127.0.0.1"]
 
 
 def test_build_server_respects_explicitly_configured_redirect_domains(settings, fake_service):
@@ -1996,7 +1994,7 @@ def test_main_disables_uvicorn_access_log_and_passes_host_port(settings):
         ) as from_env,
         patch("nextcloud_organizer_mcp.server.FastMCP.run") as fastmcp_run,
     ):
-        main()
+        main([])
 
     from_env.assert_called_once()
     fastmcp_run.assert_called_once_with(
@@ -2004,7 +2002,57 @@ def test_main_disables_uvicorn_access_log_and_passes_host_port(settings):
         host=settings.host,
         port=settings.port,
         uvicorn_config={"access_log": False},
+        host_origin_protection=False,
     )
+
+
+@pytest.mark.parametrize("argv", [["stdio"], ["http"], []])
+def test_main_passes_the_transport_argument_to_the_settings(settings, argv):
+    with (
+        patch(
+            "nextcloud_organizer_mcp.server.Settings.from_env", return_value=settings
+        ) as from_env,
+        patch("nextcloud_organizer_mcp.server.FastMCP.run"),
+    ):
+        main(argv)
+
+    from_env.assert_called_once_with(transport=argv[0] if argv else None)
+
+
+def test_main_reports_a_config_error_in_one_line(monkeypatch, capsys):
+    for name in ("NEXTCLOUD_BASE_URL", "NEXTCLOUD_USERNAME", "NEXTCLOUD_APP_PASSWORD"):
+        monkeypatch.delenv(name, raising=False)
+
+    with pytest.raises(SystemExit) as exc_info:
+        main(["stdio"])
+
+    captured = capsys.readouterr()
+    assert exc_info.value.code == 2
+    # stdout carries the protocol on stdio, so the message must not go there.
+    assert captured.out == ""
+    assert captured.err == (
+        "nextcloud-organizer-mcp: Missing required environment variables: "
+        "NEXTCLOUD_BASE_URL, NEXTCLOUD_USERNAME, NEXTCLOUD_APP_PASSWORD\n"
+    )
+
+
+def test_main_help_works_without_any_configuration(capsys):
+    with pytest.raises(SystemExit) as exc_info:
+        main(["--help"])
+
+    assert exc_info.value.code == 0
+    assert "stdio" in capsys.readouterr().out
+
+
+def test_main_guards_the_host_name_only_without_a_password(settings):
+    local = replace(settings, public_base_url="http://127.0.0.1:8000", oauth_password=None)
+    with (
+        patch("nextcloud_organizer_mcp.server.Settings.from_env", return_value=local),
+        patch("nextcloud_organizer_mcp.server.FastMCP.run") as fastmcp_run,
+    ):
+        main([])
+
+    assert fastmcp_run.call_args.kwargs["host_origin_protection"] == "auto"
 
 
 def test_main_kwargs_are_accepted_by_run_http_async(settings):
@@ -2012,7 +2060,7 @@ def test_main_kwargs_are_accepted_by_run_http_async(settings):
         patch("nextcloud_organizer_mcp.server.Settings.from_env", return_value=settings),
         patch("nextcloud_organizer_mcp.server.FastMCP.run") as fastmcp_run,
     ):
-        main()
+        main([])
 
     # The test above mocks run() away, so it can't notice FastMCP renaming or
     # dropping one of these parameters (uvicorn_config keeps the access log off).
@@ -2063,7 +2111,7 @@ def test_main_runs_stdio_transport_without_http_arguments(stdio_settings):
         patch("nextcloud_organizer_mcp.server.Settings.from_env", return_value=stdio_settings),
         patch("nextcloud_organizer_mcp.server.FastMCP.run") as fastmcp_run,
     ):
-        main()
+        main([])
 
     fastmcp_run.assert_called_once_with(transport="stdio", show_banner=False)
 
@@ -2073,7 +2121,7 @@ def test_main_stdio_kwargs_are_accepted_by_fastmcp_run(stdio_settings):
         patch("nextcloud_organizer_mcp.server.Settings.from_env", return_value=stdio_settings),
         patch("nextcloud_organizer_mcp.server.FastMCP.run") as fastmcp_run,
     ):
-        main()
+        main([])
 
     inspect.signature(FastMCP.run).bind(None, **fastmcp_run.call_args.kwargs)
 

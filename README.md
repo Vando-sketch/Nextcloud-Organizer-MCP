@@ -12,7 +12,7 @@
 <p align="center">
   <a href="https://pypi.org/project/nextcloud-organizer-mcp/"><img alt="PyPI" src="https://img.shields.io/pypi/v/nextcloud-organizer-mcp"></a>
   <a href="https://github.com/Vando-sketch/Nextcloud-Organizer-MCP/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Vando-sketch/Nextcloud-Organizer-MCP/actions/workflows/ci.yml/badge.svg"></a>
-  <img alt="Python 3.10+" src="https://img.shields.io/pypi/pyversions/nextcloud-organizer-mcp">
+  <img alt="Python 3.11+" src="https://img.shields.io/pypi/pyversions/nextcloud-organizer-mcp">
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-blue"></a>
 </p>
 
@@ -66,88 +66,64 @@ What Claude wrote shows up in the normal Nextcloud apps, immediately:
   the folders you allow with `NEXTCLOUD_FILES_ALLOWED_PATHS`.
 - **Combined day agenda**: events and due tasks together.
 - **Safe by default**: OAuth 2.1 with a password consent page, `https://` enforced for Nextcloud, clean error messages instead of stack traces.
-- **51 tools** in total, documented in the [tool reference](docs/tools.md).
+- **51 tools**, plus the 3 opt-in file tools, documented in the [tool reference](docs/tools.md).
+
+## Quick start
+
+You need a Nextcloud with the Calendar, Tasks and Notes apps, and an **app password** from
+**Settings → Security → Devices & sessions** (never your account password).
+
+**Claude Desktop or Claude Code on your computer.** Claude starts the server itself; you
+only need [uv](https://docs.astral.sh/uv/getting-started/installation/):
+
+```bash
+claude mcp add --scope user nextcloud \
+  -e NEXTCLOUD_BASE_URL=https://cloud.example.com \
+  -e NEXTCLOUD_USERNAME=your-username \
+  -e NEXTCLOUD_APP_PASSWORD=your-app-password \
+  -- uvx nextcloud-organizer-mcp stdio
+```
+
+[Claude Desktop](docs/deployment.md#1-on-your-computer) takes the same values in its
+configuration file.
+
+**claude.ai and the phone app.** These connect from Anthropic's servers, so the server needs
+a public HTTPS address. With Docker and [Tailscale](https://tailscale.com/download) on a
+machine that stays on, no domain or open port is needed:
+
+```bash
+sudo tailscale funnel --bg 8000   # prints your public address
+curl -LO https://raw.githubusercontent.com/Vando-sketch/Nextcloud-Organizer-MCP/main/compose.yaml
+# create .env with the five settings, see the setup guide
+docker compose up -d
+```
+
+Then add `<your address>/mcp` in Claude under **Settings → Connectors → Add custom
+connector** and enter your password on the page that opens. The
+[setup guide](docs/deployment.md#2-for-claudeai-and-your-phone) has each step.
+
+**Your own domain, or something else?** Use the same Docker setup
+[behind your reverse proxy](docs/deployment.md#3-on-your-own-domain), or see
+[other setups](docs/deployment-advanced.md): systemd without Docker, Cloudflare Tunnel, a
+path on your Nextcloud address, a local HTTP server.
 
 ## Compatibility
 
 | Client | Status |
 |---|---|
-| Claude (claude.ai web) as a custom connector | Supported, connector and consent flow tested against claude.ai |
-| Claude mobile and Cowork | Use the same connector as web; not tested separately |
-| Claude Desktop via [`mcp-remote`](https://github.com/geelen/mcp-remote) | Documented in the [deployment guide](docs/deployment.md#5-connect-claude) |
-| Other MCP clients and model providers | Not tested yet, planned |
+| claude.ai (web) as a custom connector | Supported, tested over Tailscale Funnel |
+| Claude mobile, Cowork and Claude Desktop with that connector | Same connection as claude.ai; not tested separately |
+| Claude Code, server on the same computer | Supported, tested |
+| Claude Code, server on a public address | Supported; covered by automated tests only |
+| Claude Desktop, server on the same computer | Documented, not run by the maintainers |
+| Other MCP clients | Not tested |
 
-The server speaks standard Streamable HTTP MCP with OAuth 2.1 (Dynamic Client
-Registration + PKCE), so other clients may work. The OAuth redirect allow-list
-defaults to `claude.ai` and `claude.com`; other clients need
-`MCP_OAUTH_ALLOWED_REDIRECT_DOMAINS` set. Reports from other clients are welcome.
-
-## Quick start
-
-Requires Python 3.10+ and a Nextcloud with the Calendar/Tasks and Notes apps.
-
-```bash
-uv tool install nextcloud-organizer-mcp   # or: pipx install nextcloud-organizer-mcp
-```
-
-Create an app password under **Settings → Security → Devices & sessions** (never
-your account password), then set:
-
-```bash
-export NEXTCLOUD_BASE_URL=https://cloud.example.com
-export NEXTCLOUD_USERNAME=your-username
-export NEXTCLOUD_APP_PASSWORD=your-app-password
-export PUBLIC_BASE_URL=https://organizer.example.com   # the URL clients use, no /mcp
-export MCP_OAUTH_PASSWORD=a-long-random-password  # required unless local
-```
-
-```bash
-nextcloud-organizer-mcp     # listens on 127.0.0.1:8000, path /mcp
-```
-
-Prefer containers? A multi-arch image is on GHCR and needs no Python or uv; see
-[Running in Docker](docs/docker.md) for a compose file and a `docker run` one-liner.
-
-From a checkout instead: `uv sync && cp .env.example .env`, edit `.env`, then
-`set -a; . ./.env; set +a; uv run nextcloud-organizer-mcp` (the server does not read
-`.env` itself, so the variables must be exported first). Every setting is documented in
-[`.env.example`](.env.example). `NEXTCLOUD_BASE_URL` must be `https://` unless it
-points at a local address.
-
-## Choose a deployment
-
-Pick the row that matches your environment. The first question is where your Claude
-client runs:
-
-- **Claude.ai (web), Claude mobile and Cowork** are cloud-hosted. Anthropic's servers
-  call your server, so it needs a **public HTTPS URL** and `MCP_OAUTH_PASSWORD`. Use one
-  of the first five rows.
-- **Claude Desktop and Claude Code on the same machine** can reach `localhost`. They need
-  no public URL and no password. Use one of the last two rows.
-
-| Option | Prerequisites | Exposure and authentication | Status |
-|---|---|---|---|
-| [Existing reverse proxy or shared Nextcloud host](docs/deployment.md#reuse-another-existing-nextcloud-proxy) | A proxy you already run with TLS on the same host, a new subdomain | Public HTTPS. `MCP_OAUTH_PASSWORD` required | Not tested (nginx, Traefik) |
-| [Path on the Nextcloud hostname](docs/deployment.md#serve-under-a-path-on-the-nextcloud-hostname) | A proxy for the Nextcloud hostname that can strip a path prefix | Public HTTPS. `MCP_OAUTH_PASSWORD` required | Partially tested (local Caddy and real Nextcloud; no public run, no Claude.ai) |
-| [New public server with Caddy](docs/deployment.md#caddy-on-the-same-host) | A host with a public IP, ports 80 and 443 open, a DNS name | Public HTTPS. `MCP_OAUTH_PASSWORD` required | Partially tested (local Caddy only, no public run) |
-| [Cloudflare Tunnel](docs/deployment.md#4c-alternative-cloudflare-tunnel) | A domain on Cloudflare; no open ports, works behind CGNAT | Public HTTPS. `MCP_OAUTH_PASSWORD` required | Partially tested (quick tunnel and scripted client; standalone `GET /mcp` stream failed on the quick tunnel) |
-| [Tailscale Funnel](docs/deployment.md#4b-expose-via-tailscale-funnel) | A Tailscale account with Funnel enabled | Public HTTPS. `MCP_OAUTH_PASSWORD` required | Supported, tested with claude.ai |
-| [Local HTTP](docs/deployment.md#local-only-use-no-public-url) | Client on the same machine, Node.js for `mcp-remote` | `http://127.0.0.1:8000` only, no password. Any local process can get a token | Supported, tested with `mcp-remote` |
-| [Native stdio](docs/deployment.md#native-stdio-transport) | Client on the same machine that can start a process | No port, no OAuth. Client starts the server | Supported, automated tests; client configs not run by the maintainers |
-
-Prefer containers? [Running in Docker](docs/docker.md) is an alternative to installing
-from PyPI. It only replaces the install; the public rows above still apply for exposure.
-"Supported" means the recipe has been verified end to end; the
-[verification checklist](docs/deployment-verification.md) records what was tested for
-each row and what is still pending. Everything else should work but is
-not confirmed, so reports are welcome.
-
-Once you have a public URL, add it in Claude under
-**Settings → Connectors → Add custom connector** with the URL `<PUBLIC_BASE_URL>/mcp`.
-`PUBLIC_BASE_URL` is the bare origin (for example `https://organizer.example.com`, no
-`/mcp`); the connector URL adds the `/mcp` path. Leave Client ID and Secret blank
-and enter your `MCP_OAUTH_PASSWORD` on the consent page that opens. Details:
-[Authentication](docs/authentication.md#registering-the-connector-in-claude).
+The server speaks standard MCP over stdio or Streamable HTTP with OAuth 2.1 (Dynamic Client
+Registration and PKCE), so other clients may work. A client that runs on another website
+needs its domain in `MCP_OAUTH_ALLOWED_REDIRECT_DOMAINS`. The
+[verification record](docs/deployment-verification.md) says what was tested and how, and
+[reports](https://github.com/Vando-sketch/Nextcloud-Organizer-MCP/issues/new/choose) are
+welcome.
 
 ## How it works
 
@@ -156,14 +132,17 @@ Claude ── HTTPS + OAuth 2.1 ──► your server (this project) ── CalD
 ```
 
 - One CalDAV connection is opened at startup and reused for every request.
-- No tool or CalDAV logic runs until a request carries a valid access token.
-- The server binds to a local HTTP port and does not handle TLS itself.
+- Over HTTP, no tool or CalDAV logic runs until a request carries a valid access token.
+- As an HTTP server it binds to a local port and does not handle TLS itself.
 - Timestamps use `MCP_DEFAULT_TIMEZONE` (default `Europe/Berlin`); naive inputs are interpreted in it.
 
 ## Documentation
 
-- [Deployment guide](docs/deployment.md) &mdash; deployment chooser, systemd, Caddy/existing Nextcloud proxy, Tailscale Funnel or Cloudflare Tunnel, local-only use, Claude connector setup, and the `nextcloud-organizer-mcp-doctor` deployment check
-- [Running in Docker](docs/docker.md) &mdash; container image, compose file, persistence, TLS
+- [Setup guide](docs/deployment.md) &mdash; the three ways to run it, connecting Claude, updating, ending logins
+- [Other setups](docs/deployment-advanced.md) &mdash; systemd, proxy requirements, Cloudflare Tunnel, subpath, local HTTP
+- [Troubleshooting](docs/troubleshooting.md) &mdash; the `nextcloud-organizer-mcp-doctor` check and known errors
+- [Running in Docker](docs/docker.md) &mdash; image, compose file, persistence
+- [All settings](.env.example)
 - [Authentication](docs/authentication.md) &mdash; OAuth model, consent page, local security patches
 - [Tool reference](docs/tools.md) &mdash; all tools with parameters, examples and error messages
 - [Architecture](docs/architecture.md) &mdash; module layout, request flow, design decisions

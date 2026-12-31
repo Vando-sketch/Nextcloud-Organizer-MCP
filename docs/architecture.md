@@ -18,8 +18,8 @@ scripts/docker-*      Image smoke test (CI) and OAuth end-to-end check (integrat
 
 ## Request flow
 
-1. An MCP request arrives over Streamable HTTP (`/mcp`). With `MCP_TRANSPORT=stdio`
-   it arrives on stdin instead, `build_server` passes no `auth`, and step 2 does
+1. An MCP request arrives over Streamable HTTP (`/mcp`). With the `stdio`
+   command it arrives on stdin instead, `build_server` passes no `auth`, and step 2 does
    not apply: the client that started the process is the only caller.
 2. FastMCP's own auth middleware (wired up via `auth=PersonalAuthProvider(...)` in
    `build_server`) requires a valid OAuth `Authorization: Bearer <access-token>` header,
@@ -67,8 +67,7 @@ boundary against a scripted (non-browser) client - it only checks that a claimed
 code is returned directly in the HTTP response to whoever calls `/authorize`.
 `MCP_OAUTH_PASSWORD` is the real gate and `Settings.__post_init__` (`config.py`) enforces
 it's set whenever `public_base_url` isn't localhost or `host` isn't a local bind address,
-and rejects the literal placeholder value shipped (commented out) in `.env.example`
-outright. The password is enforced by an interactive consent page (LOCAL PATCH 5 in
+and rejects the placeholder value that older versions of `.env.example` contained. The password is enforced by an interactive consent page (LOCAL PATCH 5 in
 `personal_auth.py`): `/authorize` parks the validated request under a random single-use
 pending key and redirects the browser to `GET`/`POST /consent` - routes the provider
 contributes by overriding FastMCP's `OAuthProvider.get_routes()` hook - where the
