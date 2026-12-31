@@ -394,3 +394,51 @@ def test_search_files_validation():
 
 def test_aclose():
     _run(_service(_never).aclose())
+
+
+# --- nextcloud_link ---
+
+
+@pytest.mark.parametrize(
+    ("link_base", "link"),
+    [
+        (None, None),
+        ("https://files.example.com/nc/", "https://files.example.com/nc/index.php/f/42"),
+    ],
+)
+def test_entries_carry_a_link_only_when_links_are_on(link_base, link):
+    entry = _entry("/remote.php/dav/files/elias/Schule/a.md").replace(
+        "<oc:size>", "<oc:fileid>42</oc:fileid><oc:size>"
+    )
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return _multistatus(entry)
+
+    service = FilesService(
+        base_url="https://cloud.example.com",
+        username="elias",
+        password="p",
+        allowed_paths=("/Schule",),
+        transport=httpx.MockTransport(handler),
+        link_base=link_base,
+    )
+    (row,) = _run(service.list_files("/Schule"))["entries"]
+    assert row.get("nextcloud_link") == link
+    assert b"fileid" in captured[0].content
+
+
+def test_an_entry_without_a_file_id_gets_no_link():
+    service = FilesService(
+        base_url="https://cloud.example.com",
+        username="elias",
+        password="p",
+        allowed_paths=("/Schule",),
+        transport=httpx.MockTransport(
+            lambda request: _multistatus(_entry("/remote.php/dav/files/elias/Schule/a.md"))
+        ),
+        link_base="https://cloud.example.com",
+    )
+    (row,) = _run(service.list_files("/Schule"))["entries"]
+    assert "nextcloud_link" not in row

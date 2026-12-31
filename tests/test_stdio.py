@@ -123,7 +123,7 @@ def test_stdio_server_answers_initialize_and_lists_tools(stdio_session):
     }
     assert by_id[1]["result"]["serverInfo"]["name"] == "nextcloud-organizer-mcp"
     tool_names = {tool["name"] for tool in by_id[2]["result"]["tools"]}
-    assert {"list_task_lists", "list_tasks", "create_task"} <= tool_names
+    assert {"list_task_lists", "list_tasks", "create_tasks"} <= tool_names
 
 
 def test_stdio_server_creates_no_oauth_state(stdio_session):

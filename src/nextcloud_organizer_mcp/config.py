@@ -74,6 +74,9 @@ class Settings:
     # absolute paths inside the user's files ("/Schule"). Empty disables the
     # file tools entirely - they are not even registered.
     files_allowed_paths: tuple[str, ...] = ()
+    # Address the tools build `nextcloud_link` from, so a client can link to an
+    # item in Nextcloud. None (the default) returns no links.
+    link_base_url: str | None = None
 
     def __post_init__(self) -> None:
         if self.transport not in _TRANSPORTS:
@@ -276,6 +279,7 @@ class Settings:
             default_timezone=default_timezone,
             transport=transport,  # type: ignore[arg-type]  # validated in __post_init__
             files_allowed_paths=files_allowed_paths,
+            link_base_url=parse_links(os.environ.get("NEXTCLOUD_LINKS", ""), notes_base_url),
         )
 
 
@@ -310,6 +314,26 @@ def _require_env(*names: str) -> dict[str, str]:
             )
         raise ConfigError(message)
     return values
+
+
+def parse_links(raw: str, base_url: str) -> str | None:
+    """Parse NEXTCLOUD_LINKS into the address links start with, or None for no links.
+
+    "1" takes NEXTCLOUD_BASE_URL. An address of its own is for a server that
+    reaches Nextcloud under an internal name no browser can open.
+    """
+    value = raw.strip()
+    if value.lower() in ("", "0", "false", "no", "off"):
+        return None
+    if value.lower() in ("1", "true", "yes", "on"):
+        return base_url.rstrip("/")
+    parsed = urlparse(value)
+    if parsed.scheme in ("http", "https") and parsed.hostname and not parsed.query:
+        return value.rstrip("/")
+    raise ConfigError(
+        "NEXTCLOUD_LINKS must be 1 to link to NEXTCLOUD_BASE_URL, or the address a browser "
+        f"opens Nextcloud under, such as 'https://cloud.example.com', got: {raw!r}"
+    )
 
 
 def parse_files_allowed_paths(raw: str) -> tuple[str, ...]:

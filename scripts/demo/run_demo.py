@@ -34,17 +34,21 @@ def scenes() -> list[dict[str, Any]]:
             "prompt": "Set up a Work list and calendar, then add a high-priority task: "
             "finish the Q4 report by Thursday 5pm, remind me 2 hours before.",
             "calls": [
-                ("create_task_list", {"display_name": "Work"}),
-                ("create_calendar", {"display_name": "Work", "color": "#0082c9"}),
+                ("create_task_list", {"name": "Work"}),
+                ("create_calendar", {"name": "Work", "color": "#0082c9"}),
                 (
-                    "create_task",
+                    "create_tasks",
                     {
                         "list_name": "Work",
-                        "title": "Finish Q4 report",
-                        "due_date": f"{thu}T17:00:00",
-                        "priority": "high",
-                        "tags": ["report"],
-                        "reminders": ["-PT2H"],
+                        "tasks": [
+                            {
+                                "title": "Finish Q4 report",
+                                "due_date": f"{thu}T17:00:00",
+                                "priority": "high",
+                                "tags": ["report"],
+                                "reminders": ["-PT2H"],
+                            }
+                        ],
                     },
                 ),
             ],
@@ -53,14 +57,18 @@ def scenes() -> list[dict[str, Any]]:
             "prompt": "Add a weekly team sync, Mondays 10:00 for 30 minutes.",
             "calls": [
                 (
-                    "create_event",
+                    "create_events",
                     {
                         "calendar_name": "Work",
-                        "title": "Team sync",
-                        "start": f"{NEXT_MONDAY.isoformat()}T10:00:00",
-                        "end": f"{NEXT_MONDAY.isoformat()}T10:30:00",
-                        "recurrence": "FREQ=WEEKLY;BYDAY=MO",
-                        "location": "Room 4",
+                        "events": [
+                            {
+                                "title": "Team sync",
+                                "start": f"{NEXT_MONDAY.isoformat()}T10:00:00",
+                                "end": f"{NEXT_MONDAY.isoformat()}T10:30:00",
+                                "recurrence": "FREQ=WEEKLY;BYDAY=MO",
+                                "location": "Room 4",
+                            }
+                        ],
                     },
                 ),
             ],
@@ -68,11 +76,15 @@ def scenes() -> list[dict[str, Any]]:
         {
             "prompt": "Block Thursday 9-11 to work on the report.",
             "calls": [
+                ("list_tasks", {"list_names": ["Work"], "search_text": "Q4"}),
                 (
-                    "list_tasks",
-                    {"list_names": ["Work"], "search_text": "Q4", "compact": True},
+                    "__timebox__",
+                    {
+                        "title": "Finish Q4 report",
+                        "start": f"{thu}T09:00:00",
+                        "end": f"{thu}T11:00:00",
+                    },
                 ),
-                ("__timebox__", {"start": f"{thu}T09:00:00", "duration_minutes": 120}),
             ],
         },
         {
@@ -83,12 +95,16 @@ def scenes() -> list[dict[str, Any]]:
             "prompt": "Start a note for the Q4 report with an outline.",
             "calls": [
                 (
-                    "create_note",
+                    "create_notes",
                     {
-                        "title": "Q4 report",
-                        "category": "Work",
-                        "content": "# Q4 report\n\n## Status\nDraft not started.\n\n"
-                        "## Open questions\n- Which revenue figures are final?\n",
+                        "notes": [
+                            {
+                                "title": "Q4 report",
+                                "category": "Work",
+                                "content": "# Q4 report\n\n## Status\nDraft not started.\n\n"
+                                "## Open questions\n- Which revenue figures are final?\n",
+                            }
+                        ]
                     },
                 ),
                 (
@@ -109,8 +125,7 @@ def _short(value: Any) -> Any:
         return {
             k: _short_uid(k, _short(v))
             for k, v in value.items()
-            if k not in {"list_url", "url", "calendar_url", "source_url", "etag"}
-            and v not in (None, [], "")
+            if k != "nextcloud_link" and v not in (None, [], "")
         }
     if isinstance(value, list):
         return [_short(v) for v in value]
@@ -118,7 +133,7 @@ def _short(value: Any) -> Any:
 
 
 def _short_uid(key: str, value: Any) -> Any:
-    if key.endswith("uid") and isinstance(value, str) and len(value) > 12:
+    if (key.endswith("uid") or key == "linked_task") and isinstance(value, str) and len(value) > 12:
         return value[:8] + "…"
     return value
 
@@ -133,12 +148,10 @@ async def main(out_path: str) -> None:
             for name, args in scene["calls"]:
                 if name == "__timebox__":
                     name, args = (
-                        "create_event_from_task",
+                        "create_events",
                         {
-                            "list_name": "Work",
-                            "task_uid": state["task_uid"],
                             "calendar_name": "Work",
-                            **args,
+                            "events": [{**args, "linked_task": state["task_uid"]}],
                         },
                     )
                 elif name == "__note_status__":
@@ -147,14 +160,12 @@ async def main(out_path: str) -> None:
                 data = result.structured_content
                 if isinstance(data, dict) and set(data) == {"result"}:
                     data = data["result"]
-                if name == "create_task":
-                    state["task_uid"] = data["uid"]
-                if name == "create_note":
-                    state["note_id"] = data["id"]
-                shown = {k: v for k, v in args.items() if k not in {"task_uid", "note_id"}} | (
-                    {"task_uid": "…"} if "task_uid" in args else {}
-                )
-                steps.append({"tool": name, "args": shown, "result": _short(data)})
+                if name == "create_tasks":
+                    state["task_uid"] = data["tasks"][0]["uid"]
+                if name == "create_notes":
+                    state["note_id"] = data["notes"][0]["id"]
+                shown = {k: v for k, v in args.items() if k != "note_id"}
+                steps.append({"tool": name, "args": _short(shown), "result": _short(data)})
             transcript.append({"prompt": scene["prompt"], "steps": steps})
     with open(out_path, "w") as fh:
         json.dump(transcript, fh, indent=2, ensure_ascii=False, default=str)

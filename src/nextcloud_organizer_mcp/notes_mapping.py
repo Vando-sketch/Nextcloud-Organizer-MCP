@@ -11,14 +11,12 @@ from .mapping import format_datetime_output
 
 @dataclass(frozen=True)
 class NoteFields:
-    """The optional note fields shared by create_note/update_note.
+    """The optional note fields shared by create_notes/update_notes.
 
-    A field left as `None` means "leave unchanged" (update_note) or "not
-    set" (create_note) - unlike CalDAV's TaskFields/EventFields, the Notes
-    API itself accepts a partial JSON body for PUT, so `to_request_body`
-    can build that body directly with no separate "clear" concept: a note
-    field can't be cleared back to absent, only overwritten (e.g. with an
-    empty string).
+    A field left as `None` means "leave unchanged" (update_notes) or "not
+    set" (create_notes). The Notes API itself accepts a partial JSON body for
+    PUT, so `to_request_body` builds that body directly. A note field can't be
+    absent, only empty, so clearing one means writing an empty string.
     """
 
     title: str | None = None
@@ -60,8 +58,8 @@ def _format_modified(modified: Any) -> str | None:
 def parse_note_summary(note: dict[str, Any]) -> dict[str, Any]:
     """Parse a Notes API note object into the server's summary dict.
 
-    Used for list_notes/search_notes, which deliberately omit `content`
-    (content) to keep a listing cheap - `get_note` returns the full note.
+    Used for everything but `get_note`: a listing, and the answer of a tool
+    that changed notes, stay cheap without `content`.
     """
     return {
         "id": note["id"],

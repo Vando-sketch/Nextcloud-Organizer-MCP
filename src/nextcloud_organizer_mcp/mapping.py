@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 import re
 import unicodedata
+import uuid
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from typing import Any, NamedTuple
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from dateutil.rrule import rrulestr
-from icalendar import Alarm, vDuration, vRecur
+from icalendar import Alarm, vDDDTypes, vDuration, vRecur
 
 from .errors import InvalidTaskDataError
 
@@ -24,7 +27,7 @@ VISIBILITY_LABELS: dict[str, str] = {
 # Reverse of VISIBILITY_LABELS for parsing CLASS back to a label; an unknown
 # CLASS value (a foreign client's extension) reads as None, like a missing one.
 _ICAL_CLASS_TO_LABEL: dict[str, str] = {v: k for k, v in VISIBILITY_LABELS.items()}
-# RFC 5545 VTODO STATUS values <-> the status labels `update_task`'s `status`
+# RFC 5545 VTODO STATUS values <-> the status labels `update_tasks`' `status`
 # parameter and `list_tasks`/`get_task`'s `status` result key use. "completed"
 # and "open" existed before this map did (as the two-valued collapse
 # `parse_vtodo` used to do); "in-progress"/"cancelled" are new. See
@@ -88,7 +91,7 @@ _CLEAR_SPECS: dict[str, tuple[str, str | None]] = {
 
 @dataclass(frozen=True)
 class TaskFields:
-    """The optional task fields shared by create_task/update_task, in one place.
+    """The optional task fields shared by create_tasks/update_tasks, in one place.
 
     This is the single definition of the (previously hand-copied five times,
     C3) task parameter list. The MCP tool functions in `server.py`
@@ -97,20 +100,21 @@ class TaskFields:
     below that layer (`CalDavService`, `apply_task_fields`) works with this
     dataclass instead of a long kwarg list.
 
-    A field left as `None` means "leave unchanged" (update_task) or "not set"
-    (create_task). `clear` names fields to remove entirely on update_task
+    A field left as `None` means "leave unchanged" (update_tasks) or "not set"
+    (create_tasks). `clear` names fields to remove entirely on update_tasks
     instead (B3) - see `apply_task_fields` for the accepted names and the
     validation rules (unknown names, and setting+clearing the same field in
     one call, both raise `InvalidTaskDataError`).
 
-    `exception_dates`, when set, *replaces* the task's full EXDATE set (not an
-    append), mirroring `EventFields.exception_dates` down to the validation.
+    `exception_dates` and `tags`, when set, *replace* the stored set. The
+    `add_*`/`remove_*` fields change single entries of it instead and are
+    applied after it (`change_tags`, `change_exdates`).
 
     `status` defaults to "open" when left unset (no STATUS property is
     written, which RFC 5545 reads as NEEDS-ACTION) and is otherwise one of
-    `TASK_STATUS_LABELS`. `create_task` accepts it too, so importing an
+    `TASK_STATUS_LABELS`. `create_tasks` accepts it too, so importing an
     already-finished task takes one call instead of a create followed by a
-    complete. `"completed"` mirrors `complete_task`
+    complete. `"completed"` mirrors `complete_tasks`
     (STATUS/PERCENT-COMPLETE/COMPLETED), `"open"` is the reopen path
     (removes COMPLETED, resets PERCENT-COMPLETE to 0), and
     `"in-progress"`/`"cancelled"` only set STATUS. If `progress_percent` is
@@ -133,6 +137,10 @@ class TaskFields:
     recurrence: str | None = None
     exception_dates: list[str] | None = None
     status: str | None = None
+    add_tags: list[str] | None = None
+    remove_tags: list[str] | None = None
+    add_exception_dates: list[str] | None = None
+    remove_exception_dates: list[str] | None = None
     clear: tuple[str, ...] | list[str] = field(default_factory=tuple)
 
 
@@ -521,20 +529,12 @@ def parse_rrule_text(text: str, anchor: date | datetime | None = None) -> vRecur
             raise InvalidTaskDataError("BYHOUR must be between 0 and 23.")
 
     if anchor is not None and "UNTIL" in recur:
-        until_val = recur["UNTIL"][0]
-        if isinstance(anchor, datetime):
-            anchor_dt = anchor.astimezone(timezone.utc)
-            if not isinstance(until_val, datetime):
-                until_dt = datetime.combine(until_val, time.min, tzinfo=timezone.utc)
-            else:
-                until_dt = until_val if until_val.tzinfo else until_val.replace(tzinfo=timezone.utc)
-                until_dt = until_dt.astimezone(timezone.utc)
-            if until_dt < anchor_dt:
-                raise InvalidTaskDataError("UNTIL cannot be before the start date.")
-        else:
-            until_date = until_val.date() if isinstance(until_val, datetime) else until_val
-            if until_date < anchor:
-                raise InvalidTaskDataError("UNTIL cannot be before the start date.")
+        # Written in the form RFC 5545 demands, or some clients (and
+        # `dateutil`) refuse the whole rule.
+        until: Any = _until_for(recur["UNTIL"][0], anchor)
+        if until < anchor:
+            raise InvalidTaskDataError("UNTIL cannot be before the start date.")
+        recur["UNTIL"] = [until]
 
     return recur
 
@@ -579,8 +579,26 @@ def _component_zone(component) -> tzinfo | None:
     None for an all-day (date-valued) or absent DTSTART, and for a floating
     one - none of those anchor anything to a zone.
     """
-    value = _component_start(component)
-    return value.tzinfo if isinstance(value, datetime) else None
+    return _property_zone(component.get("dtstart"))
+
+
+def _property_zone(prop: Any) -> tzinfo | None:
+    """The zone a stored date/time is expressed in, None for a date or a floating time.
+
+    Outlook and others name their zones their own way ("W. Europe Standard
+    Time"). Such a name is resolved to the IANA zone it means: written back in
+    UTC instead, a series would lose its daylight-saving rules.
+    """
+    zone = getattr(getattr(prop, "dt", None), "tzinfo", None)
+    if zone is None or isinstance(zone, ZoneInfo):
+        return zone
+    tzid = (getattr(prop, "params", None) or {}).get("TZID")
+    return (_resolve_tzid(str(tzid)) if tzid else None) or zone
+
+
+def _is_named_zone(zone: tzinfo | None) -> bool:
+    """Whether a zone has a name of its own, unlike UTC, a fixed offset or none."""
+    return isinstance(zone, ZoneInfo) and zone.key not in _UTC_ZONE_KEYS
 
 
 def _wire_zone(zone: tzinfo | None) -> tzinfo:
@@ -607,7 +625,7 @@ def _anchored(value: date | datetime, zone: tzinfo | None) -> date | datetime:
 
     - `get_event` -> `update_event` must not re-anchor a recurring event to a
       fixed UTC instant, the one form that reintroduces DST drift;
-    - the same for `get_task` -> `update_task` on a recurring VTODO: a series
+    - the same for `get_task` -> `update_tasks` on a recurring VTODO: a series
       anchored to a UTC instant slides an hour at every DST transition, which
       is only visible once the listings expand it (finding 5.7);
     - DTSTART and DTEND (and DTSTART and DUE) must not end up anchored to
@@ -759,16 +777,16 @@ def _extract_exdates(component) -> list[str]:
 
 
 def _day_zone(component) -> tzinfo:
-    """The zone this component's days are reckoned in.
+    """The zone this component's days are reckoned in: the one its series repeats in.
 
     Deliberately not `_wire_zone`, which answers a different question - how a
     value is *written*. It sends anything but an IANA zone to UTC, and for a
     floating component that would put a 01:00 occurrence on the previous day,
     disagreeing with `_occurrence_key`, which reads a floating value in the
-    server's default zone like everything else here. So: the zone DTSTART
-    names when it names one, the default zone otherwise.
+    server's default zone like everything else here.
     """
-    zone = _component_zone(component)
+    anchor = _series_anchor(component)
+    zone = anchor.tzinfo if isinstance(anchor, datetime) else None
     return zone if zone is not None else get_default_timezone()
 
 
@@ -813,6 +831,95 @@ def _exdate_component_values(component) -> list[date | datetime]:
     return values
 
 
+def _series_anchor(component) -> date | datetime | None:
+    """The value a component's rule counts from, in the zone its dates repeat in.
+
+    That is its start, or the due date of a task without one. An event in UTC
+    repeats in UTC, as every calendar app shows it. A *task* in UTC or at a
+    fixed offset repeats in the server's default zone: apps do not expand
+    tasks, and versions before 1.0 stored a start given with an offset that
+    way, so a task at 09:00 means 09:00 all year.
+    """
+    prop = component.get("dtstart", component.get("due"))
+    value = getattr(prop, "dt", None)
+    if not isinstance(value, datetime):
+        return value if isinstance(value, date) else None
+    zone = _property_zone(prop)
+    if component.name == "VTODO" and not _is_named_zone(zone):
+        zone = get_default_timezone()
+    return value if zone is None else _as_utc(value).astimezone(zone)
+
+
+def _until_for(until: date | datetime, anchor: date | datetime) -> date | datetime:
+    """A rule's UNTIL in the form that fits the start of its series.
+
+    RFC 5545 3.3.10 wants a date for an all-day series and UTC for one in a
+    zone. Callers and other clients write either for both. A date means that
+    whole day, a time without a zone is a local one.
+    """
+    if not isinstance(anchor, datetime):
+        if not isinstance(until, datetime):
+            return until
+        if until.tzinfo is None or until.time() == time.min:
+            return until.date()
+        return until.astimezone(get_default_timezone()).date()
+    if not isinstance(until, datetime):
+        until = datetime.combine(until, time(23, 59, 59))
+    if anchor.tzinfo is None:
+        if until.tzinfo is None:
+            return until
+        return until.astimezone(get_default_timezone()).replace(tzinfo=None)
+    if until.tzinfo is None:
+        until = until.replace(tzinfo=anchor.tzinfo)
+    return until.astimezone(timezone.utc)
+
+
+_UNTIL_PART_RE = re.compile(r"(?<=UNTIL=)[^;]+", re.IGNORECASE)
+
+
+class _SeriesDate(NamedTuple):
+    """One date of a series, and how many of its COUNT the dates before it used."""
+
+    value: date | datetime
+    used_up: int
+
+
+def _series_dates(component) -> Iterator[_SeriesDate]:
+    """The dates of a repeating component in order, skipped ones included.
+
+    The one place that turns a rule into dates, so that listing, skipping and
+    completing can never disagree about them. The start is always the first
+    date (RFC 5545 3.8.5.3), also when the rule itself would not produce it.
+    RDATEs are not part of it. Stops after `_RECURRENCE_SCAN_LIMIT` dates.
+
+    Raises `ValueError`, `TypeError` or `OverflowError` for a rule that cannot
+    be read, as `dateutil` does.
+    """
+    anchor = _series_anchor(component)
+    if anchor is None:
+        raise ValueError("a series needs a date to count from")
+    all_day = not isinstance(anchor, datetime)
+    # `_extract_rrule`, not `rrule_prop.to_ical()`: a component carrying a
+    # duplicated RRULE property exposes a *list* here, and `.to_ical()` on
+    # a list raises AttributeError (finding 5.6, same crash, same fix).
+    text = _UNTIL_PART_RE.sub(
+        lambda until: (
+            vDDDTypes(_until_for(vDDDTypes.from_ical(until[0]), anchor)).to_ical().decode()
+        ),
+        str(_extract_rrule(component)),
+    )
+    rule = rrulestr(text, dtstart=anchor)
+    first = _occurrence_key(anchor, all_day=all_day)
+    yield _SeriesDate(anchor, 0)
+    for position, occurrence in enumerate(rule):
+        if position >= _RECURRENCE_SCAN_LIMIT:
+            return
+        # `dateutil` expands an all-day series into naive midnights.
+        value = occurrence.date() if all_day else occurrence
+        if _occurrence_key(value, all_day=all_day) > first:
+            yield _SeriesDate(value, position)
+
+
 class _OccurrenceIndex(NamedTuple):
     """One component's recurrence set, indexed both ways an exception date asks.
 
@@ -843,26 +950,21 @@ def _occurrence_index(component, *, until: date | None) -> _OccurrenceIndex:
     after `_RECURRENCE_SCAN_LIMIT` of them, so a per-second rule cannot turn a
     validity check into a year-deep walk.
     """
-    dtstart_value = _component_start(component)
-    if dtstart_value is None:
+    anchor = _series_anchor(component)
+    if anchor is None:
         return _OccurrenceIndex({}, {}, False, False)
-    all_day = not isinstance(dtstart_value, datetime)
+    all_day = not isinstance(anchor, datetime)
     zone = _day_zone(component)
 
     by_key: dict[Any, date | datetime] = {}
     by_day: dict[date, list[date | datetime]] = {}
 
-    def _own_kind(value: date | datetime) -> date | datetime:
-        """`dateutil` expands an all-day series into naive midnights, and an
-        RDATE may be written either way. The set is kept in the component's
-        own kind, so an occurrence taken from it can be written straight back
-        as an EXDATE."""
-        if all_day and isinstance(value, datetime):
-            return value.date()
-        return value
-
     def record(value: date | datetime) -> None:
-        value = _own_kind(value)
+        if all_day and isinstance(value, datetime):
+            # An RDATE may be written either way. The set is kept in the
+            # component's own kind, so an occurrence taken from it can be
+            # written straight back as an EXDATE.
+            value = value.date()
         key = _occurrence_key(value, all_day=all_day)
         if key in by_key:
             return
@@ -876,22 +978,16 @@ def _occurrence_index(component, *, until: date | None) -> _OccurrenceIndex:
         # RDATEs alone are still a recurrence set this can answer for.
         return _OccurrenceIndex(by_key, by_day, bool(by_key), True)
 
-    complete = True
+    scanned = 0
     try:
-        # `_extract_rrule`, not `rrule_prop.to_ical()`: a component carrying a
-        # duplicated RRULE property exposes a *list* here, and `.to_ical()` on
-        # a list raises AttributeError (finding 5.6, same crash, same fix).
-        rule = rrulestr(str(_extract_rrule(component)), dtstart=dtstart_value)
-        for position, occurrence in enumerate(rule):
-            if position >= _RECURRENCE_SCAN_LIMIT:
-                complete = False
+        for occurrence in _series_dates(component):
+            if until is not None and _local_date(occurrence.value, zone) > until:
                 break
-            if until is not None and _local_date(_own_kind(occurrence), zone) > until:
-                break
-            record(occurrence)
+            scanned = occurrence.used_up + 1
+            record(occurrence.value)
     except (ValueError, TypeError, OverflowError):
         return _OccurrenceIndex(by_key, by_day, False, False)  # proves nothing
-    return _OccurrenceIndex(by_key, by_day, True, complete)
+    return _OccurrenceIndex(by_key, by_day, True, scanned < _RECURRENCE_SCAN_LIMIT)
 
 
 @dataclass(frozen=True)
@@ -1029,6 +1125,257 @@ def match_existing_exdates(
     return drop, skipped
 
 
+def change_exdates(
+    component,
+    *,
+    add: list[str] | None = None,
+    remove: list[str] | None = None,
+    noun: str = "event",
+    repeated: bool = False,
+) -> None:
+    """Add and/or remove single exception dates, keeping the stored rest.
+
+    Removals run before additions, so a date named in both ends up present. A
+    date-only spec means the whole day, also on a timed series. A spec that
+    changes nothing here is tolerated as long as another one fits, because one
+    call covers several series that do not all run on the same days. When none
+    fits, the call did nothing for this component, and that is an error -
+    unless `repeated` says that an earlier attempt may have done it already.
+    """
+    add = list(add or [])
+    remove = list(remove or [])
+    if not add and not remove:
+        return
+    if add and "rrule" not in component and "rdate" not in component:
+        raise InvalidTaskDataError(f"This {noun} does not repeat, so it has no dates to skip.")
+    start_value = _component_start(component)
+    # An event without a DTSTART is not an all-day event;
+    # `match_existing_exdates` reads it the same way.
+    all_day = start_value is not None and not isinstance(start_value, datetime)
+
+    kept: dict[Any, date | datetime] = {}
+    for value in _exdate_component_values(component):
+        kept.setdefault(_occurrence_key(value, all_day=all_day), value)
+    drop, skipped = match_existing_exdates(component, remove, noun=noun)
+    resolution = resolve_exdate_specs(component, add, noun=noun)
+    skipped = [*skipped, *resolution.skipped]
+    if len(skipped) == len(add) + len(remove) and not repeated:
+        reasons = "; ".join(f"'{spec}': {reason}" for spec, reason in skipped)
+        raise InvalidTaskDataError(f"No exception date was changed. {reasons}.")
+
+    for key in drop:
+        kept.pop(key, None)
+    for value in resolution.values:
+        kept.setdefault(_occurrence_key(value, all_day=all_day), value)
+    _write_exdates(component, list(kept.values()), all_day=all_day, noun=noun)
+
+
+def _write_exdates(component, values: list[date | datetime], *, all_day: bool, noun: str) -> None:
+    """Replace the component's EXDATEs with `values`, in the component's own spelling.
+
+    Every value of one EXDATE property shares that property's parameters, so
+    the datetimes are re-expressed in the component's zone first, by the same
+    rule as in `_exdate_values`. A set that mixes dates and datetimes (left
+    behind by another client) cannot be written under one property at all. It
+    is reported rather than coerced, because either coercion would move an
+    exception to a different moment than the one stored.
+    """
+    if len({isinstance(value, datetime) for value in values}) > 1:
+        raise InvalidTaskDataError(
+            f"This {noun}'s stored exception dates mix dates and times, which cannot be "
+            "written together. Replace the whole set with exception_dates instead."
+        )
+    zone = _wire_zone(_component_zone(component))
+    written = [
+        # `_as_utc` first: a floating value means the server's default zone.
+        # `astimezone` alone would read it in the host machine's zone.
+        _as_utc(value).astimezone(zone) if isinstance(value, datetime) else value
+        for value in sorted(values, key=lambda value: _occurrence_key(value, all_day=all_day))
+    ]
+    if "exdate" in component:
+        del component["exdate"]
+    if written:
+        component.add("exdate", written)
+
+
+def series_anchor(component) -> date | datetime | None:
+    """Where a repeating component starts, to be handed to `series_move` after a change."""
+    return _series_anchor(component) if "rrule" in component or "rdate" in component else None
+
+
+def series_move(
+    component, before: date | datetime | None
+) -> Callable[[date | datetime], date | datetime] | None:
+    """How the dates of a series moved when its start changed from `before`, or None.
+
+    Exception dates and separately stored occurrences name a date of the
+    series by its exact moment. If the start moves and they stay, they name
+    nothing any more: skipped dates come back and changed ones appear twice.
+
+    A date follows its series by the same wall-clock distance. Only when the
+    start moved by a day or more is there a choice: a daily series that now
+    begins later still runs on the same days, a weekly one moved from Monday to
+    Tuesday does not. The day is kept if the series still runs on it.
+    """
+    after = _series_anchor(component)
+    if before is None or after is None or before == after:
+        return None
+    was_timed, is_timed = isinstance(before, datetime), isinstance(after, datetime)
+
+    def wall(value: date | datetime, anchor: date | datetime) -> datetime:
+        """The clock and calendar reading of `value` where `anchor` is."""
+        if not isinstance(value, datetime):
+            return datetime.combine(value, time.min)
+        zone = anchor.tzinfo if isinstance(anchor, datetime) else None
+        return _as_utc(value).astimezone(zone or get_default_timezone()).replace(tzinfo=None)
+
+    old, new = wall(before, before), wall(after, after)
+    days = timedelta(days=(new.date() - old.date()).days)
+    # From all-day to a time, `old` is midnight, so this is the new time itself.
+    clock = new - old - days if is_timed else timedelta(0)
+
+    def placed(reading: datetime) -> date | datetime:
+        if not isinstance(after, datetime):
+            return reading.date()
+        return _resolve_in_zone(reading.replace(tzinfo=after.tzinfo))
+
+    def move(value: date | datetime) -> date | datetime:
+        if isinstance(value, datetime) is not was_timed:
+            return value  # it never named a date of this series
+        reading = wall(value, before)
+        same_day, moved_along = placed(reading + clock), placed(reading + days + clock)
+        if was_timed and is_timed and abs(new - old) < timedelta(days=1):
+            return moved_along
+        latest = max(_local_date(day, _day_zone(component)) for day in (same_day, moved_along))
+        index = _occurrence_index(component, until=latest)
+        starts_later = _local_date(same_day, _day_zone(component)) < new.date()
+        if (
+            index.known
+            and not starts_later
+            and _occurrence_key(same_day, all_day=not is_timed) not in index.by_key
+            and _occurrence_key(moved_along, all_day=not is_timed) in index.by_key
+        ):
+            return moved_along
+        return same_day
+
+    return move
+
+
+def _follow_new_start(
+    component, before: date | datetime | None, *, new_rule: bool, noun: str
+) -> None:
+    """Move the exception dates and the end of a series along with its new start.
+
+    With `new_rule` the end was given in the same call, for the new start.
+    """
+    move = series_move(component, before)
+    after = _series_anchor(component)
+    if move is None or before is None or after is None:
+        return
+    rule = component.get("rrule")
+    until = rule.get("UNTIL") if isinstance(rule, vRecur) else None
+    sub_daily = isinstance(rule, vRecur) and rule.get("FREQ", [""])[0] in (
+        "HOURLY",
+        "MINUTELY",
+        "SECONDLY",
+    )
+    if isinstance(rule, vRecur) and until and not new_rule and not sub_daily:
+        # An UNTIL is often the exact moment of the last date. If the start
+        # moves to a later hour, that date would drop out, so UNTIL becomes
+        # the end of the last day it still included.
+        old_until = _until_for(until[0], before)
+        last_day = _local_date(old_until, _zone_of(before))
+        if isinstance(before, datetime) and isinstance(old_until, datetime):
+            if _as_utc(old_until).astimezone(_zone_of(before)).time() < before.time():
+                last_day -= timedelta(days=1)
+        rule["UNTIL"] = [_until_for(last_day, after)]
+    values = _exdate_component_values(component)
+    if values and all(
+        isinstance(value, datetime) == isinstance(before, datetime) for value in values
+    ):
+        _write_exdates(
+            component,
+            [move(value) for value in values],
+            all_day=not isinstance(after, datetime),
+            noun=noun,
+        )
+
+
+def move_overrides(components, master, before: date | datetime | None) -> None:
+    """Move the separately stored occurrences of a series along with its new start.
+
+    `components` is everything in the same file, `before` where the series
+    started until now. An occurrence that was moved on its own keeps its time.
+    One on which only something else was changed moves with the others.
+    """
+    move = series_move(master, before)
+    if move is None:
+        return
+    for component in components:
+        if component.name != master.name or "recurrence-id" not in component:
+            continue
+        old = component["recurrence-id"].dt
+        new = move(old)
+        if new == old:
+            continue
+        _set(component, "recurrence-id", new)
+        start = _component_start(component)
+        if start != old:
+            continue
+        _set(component, "dtstart", new)
+        end_name = "due" if component.name == "VTODO" else "dtend"
+        if end_name not in component:
+            continue
+        if isinstance(new, datetime) is isinstance(old, datetime):
+            length = component[end_name].dt - start
+        elif end_name in master:
+            length = master[end_name].dt - master["dtstart"].dt
+        else:
+            del component[end_name]
+            continue
+        _set(component, end_name, new + length)
+
+
+def _zone_of(anchor: date | datetime) -> tzinfo:
+    zone = anchor.tzinfo if isinstance(anchor, datetime) else None
+    return zone if zone is not None else get_default_timezone()
+
+
+def _repeat_in_default_zone(component) -> None:
+    """Write a new series whose dates name no zone in the server's default one.
+
+    A start given with an offset ("+01:00") is stored in UTC, which is right
+    for a single date. A series in UTC would slide an hour with every
+    daylight-saving change.
+    """
+    for name in ("dtstart", "dtend", "due"):
+        prop = component.get(name)
+        value = getattr(prop, "dt", None)
+        if (
+            isinstance(value, datetime)
+            and value.tzinfo
+            and not _is_named_zone(_property_zone(prop))
+        ):
+            _set(component, name, _resolve_in_zone(value.astimezone(get_default_timezone())))
+
+
+def change_tags(component, add: list[str] | None, remove: list[str] | None) -> None:
+    """Add and/or remove single CATEGORIES entries, ignoring case, keeping the rest."""
+    if not add and not remove:
+        return
+    drop = {_fold(tag) for tag in remove or []}
+    tags = [tag for tag in _extract_categories(component) if _fold(tag) not in drop]
+    present = {_fold(tag) for tag in tags}
+    for tag in add or []:
+        if _fold(tag) not in present:
+            present.add(_fold(tag))
+            tags.append(tag)
+    if "categories" in component:
+        del component["categories"]
+    if tags:
+        component.add("categories", tags)
+
+
 def _check_exdates_match_occurrences(
     component,
     entries: list[str],
@@ -1097,7 +1444,7 @@ def _check_rrule_anchor(todo, fields: TaskFields) -> None:
     Runs after all clears/sets in `apply_task_fields`, so it validates the
     component's *final* state - the same rule
     `event_mapping._check_start_end_consistency` follows for DTSTART/DTEND.
-    That matters for `update_task`: a call that only sets `recurrence` must
+    That matters for `update_tasks`: a call that only sets `recurrence` must
     be checked against whatever DTSTART the stored task already has, not
     just the fields passed in this call, so it isn't rejected merely because
     the anchor wasn't repeated here - and, symmetrically, an update that both
@@ -1357,11 +1704,11 @@ def _validate_clear(fields: TaskFields, clear: tuple[str, ...]) -> None:
         )
 
 
-def apply_task_fields(todo, fields: TaskFields) -> None:
+def apply_task_fields(todo, fields: TaskFields, *, repeated: bool = False) -> None:
     """Apply the given `TaskFields` onto an icalendar VTODO component in place.
 
-    Fields left as None are left untouched, which is what gives create_task
-    and update_task their "only set what's provided" semantics. Field names
+    Fields left as None are left untouched, which is what gives create_tasks
+    and update_tasks their "only set what's provided" semantics. Field names
     listed in `fields.clear` are removed from the component entirely (B3);
     clearing and setting the same field in one call, or naming an unknown
     field (including "title", which cannot be cleared), raises
@@ -1382,9 +1729,20 @@ def apply_task_fields(todo, fields: TaskFields) -> None:
     entries naming no occurrence of the task's series, are rejected rather than
     stored to cancel nothing. Clearing `recurrence` also drops EXDATE and
     RDATE, which mean nothing without a recurrence set (finding 5.8).
+
+    A new start takes the exception dates of a series along (`series_move`).
+    `repeated` is for a second attempt after a lost answer: what the first one
+    did already is no mistake then.
     """
     clear = tuple(fields.clear or ())
     _validate_clear(fields, clear)
+    before = series_anchor(todo)
+    readable_alarms = [
+        alarm
+        for alarm in todo.subcomponents
+        if alarm.name == "VALARM" and _read_alarm(alarm, todo) is not None
+    ]
+    counted_from = _expected_related(todo)
 
     # Clears run first, so a later set of a *different* field (and the
     # reminders rebuild below) observe the final DTSTART/DUE presence.
@@ -1426,6 +1784,16 @@ def apply_task_fields(todo, fields: TaskFields) -> None:
         if not names_timezone(fields.due_date):
             due_value = _anchored(due_value, zone)
         _set(todo, "due", due_value)
+    if _starts_repeating(todo, fields.recurrence, before) and not names_timezone(
+        fields.start_date or ""
+    ):
+        _repeat_in_default_zone(todo)
+    if _expected_related(todo) not in (None, counted_from):
+        # Reminders count from the due date if there is one. The ones a caller
+        # could see before have to stay visible, or they can never be replaced.
+        for alarm in readable_alarms:
+            if isinstance(alarm["trigger"].dt, timedelta):
+                alarm["trigger"].params["RELATED"] = _expected_related(todo)
     if fields.priority is not None:
         _set(todo, "priority", priority_label_to_ical(fields.priority))
     if fields.status is not None:
@@ -1465,6 +1833,7 @@ def apply_task_fields(todo, fields: TaskFields) -> None:
         _set(todo, "url", fields.url)
     if fields.tags is not None:
         _set(todo, "categories", list(fields.tags))
+    change_tags(todo, fields.add_tags, fields.remove_tags)
     if fields.notes is not None:
         _set(todo, "description", fields.notes)
     if fields.visibility is not None:
@@ -1482,6 +1851,7 @@ def apply_task_fields(todo, fields: TaskFields) -> None:
         if dtstart_prop is not None:
             anchor_val = getattr(dtstart_prop, "dt", None)
         _set(todo, "rrule", parse_rrule_text(fields.recurrence, anchor_val))
+    _follow_new_start(todo, before, new_rule=fields.recurrence is not None, noun="task")
     if fields.exception_dates is not None:
         # Replace, not append: drop every existing EXDATE, then write all
         # entries as one EXDATE property with a comma-separated value list.
@@ -1503,6 +1873,13 @@ def apply_task_fields(todo, fields: TaskFields) -> None:
                 field_name="start_date",
             )
             todo.add("exdate", exdate_values)
+    change_exdates(
+        todo,
+        add=fields.add_exception_dates,
+        remove=fields.remove_exception_dates,
+        noun="task",
+        repeated=repeated,
+    )
 
     if fields.reminders is not None:
         apply_alarms(todo, list(fields.reminders), str(todo.get("summary", "Reminder")))
@@ -1510,11 +1887,142 @@ def apply_task_fields(todo, fields: TaskFields) -> None:
     _check_rrule_anchor(todo, fields)
 
 
+def _starts_repeating(component, recurrence: str | None, before: date | datetime | None) -> bool:
+    """Whether this change makes a series out of something without repeating times."""
+    repeats = recurrence is not None or "rrule" in component
+    return repeats and not isinstance(before, datetime)
+
+
 def mark_completed(todo) -> None:
     """Mark a VTODO component as completed: STATUS, PERCENT-COMPLETE and COMPLETED timestamp."""
     _set(todo, "status", "COMPLETED")
     _set(todo, "percent-complete", 100)
     _set(todo, "completed", datetime.now(timezone.utc))
+
+
+#: Namespace for the UID of a finished date split off a repeating task, see
+#: `complete_todo`. Any fixed UUID does; changing it would only cost the
+#: idempotency of a completion retried across the change.
+_FINISHED_DATE_NAMESPACE = uuid.UUID("5a0f3e5e-6d0c-4a53-9b0e-5f1f6a3f2c11")
+
+
+def occurrence_marker(todo) -> str | None:
+    """The date a repeating task currently stands at, or None for any other task.
+
+    A rule without a start or due date has no dates either, so such a task
+    counts as an ordinary one.
+
+    `CalDavService.complete_tasks` compares it between two attempts, to notice
+    that the first one already moved the task on although its answer got lost.
+    """
+    if "rrule" not in todo:
+        return None
+    return format_datetime_output(_series_anchor(todo))
+
+
+def complete_todo(todo) -> Any | None:
+    """Complete a VTODO in place, the way the Nextcloud Tasks app does.
+
+    An ordinary task is marked completed. A repeating one is done for its
+    current date only: DTSTART and DUE move to the next date together, a COUNT
+    shrinks by the dates used up, and the finished date is returned as a
+    separate, completed VTODO for the caller to store. The last date of a
+    series has no next one, so it completes the task itself.
+
+    The finished date becomes a task of its own rather than a RECURRENCE-ID
+    override inside the series: several mobile clients refuse a file with two
+    VTODOs, and the series would grow with every completion. Its UID is
+    derived from the series and the date, so completing the same date twice
+    (a retry after a lost answer) writes the same task again instead of a
+    second one.
+    """
+    dates = _next_dates(todo) if occurrence_marker(todo) is not None else []
+    if dates:
+        # Usually the date the task already stands at. A skipped one is not
+        # there to be completed, so the task moves past it first.
+        _advance_series(todo, *dates[0])
+    if len(dates) < 2:
+        if str(todo.get("status", "")).upper() != "COMPLETED":
+            mark_completed(todo)
+        return None
+
+    finished = copy.deepcopy(todo)
+    for name in ("rrule", "exdate", "rdate"):
+        if name in finished:
+            del finished[name]
+    finished.subcomponents = [c for c in finished.subcomponents if c.name != "VALARM"]
+    # The subtasks belong to the series, not to one finished date of it.
+    parent = extract_parent_uid(todo)
+    if "related-to" in finished:
+        del finished["related-to"]
+    if parent is not None:
+        finished.add("related-to", parent, parameters={"RELTYPE": "PARENT"})
+    marker = occurrence_marker(todo)
+    _set(finished, "uid", str(uuid.uuid5(_FINISHED_DATE_NAMESPACE, f"{todo.get('uid')}#{marker}")))
+    mark_completed(finished)
+
+    (here, used_here), (there, used_there) = dates
+    _advance_series(todo, there - here, used_there - used_here)
+    _set(todo, "status", "NEEDS-ACTION")
+    _set(todo, "percent-complete", 0)
+    if "completed" in todo:
+        del todo["completed"]
+    return finished
+
+
+def _advance_series(todo, distance: timedelta, used_up: int) -> None:
+    """Move a repeating task on by `distance`, shrinking its COUNT by the dates used up."""
+    if not distance:
+        return
+    for name in ("dtstart", "due"):
+        prop = todo.get(name)
+        if prop is not None:
+            _set(todo, name, _moved_by(prop, distance))
+    rrule = todo["rrule"][0] if isinstance(todo["rrule"], list) else todo["rrule"]
+    if rrule.get("COUNT"):
+        rrule["COUNT"] = [rrule["COUNT"][0] - used_up]
+
+
+def _next_dates(todo) -> list[tuple[timedelta, int]]:
+    """The date a repeating task is due to be completed for, and the one after it.
+
+    Each as (distance from where the task stands, dates used up on the way).
+    Skipped dates (EXDATE) are passed over but do count towards a COUNT. Fewer
+    than two when the series ends. RDATEs are ignored: moving the start onto
+    one would shift the rule's own dates.
+    """
+    all_day = not isinstance(_series_anchor(todo), datetime)
+    skipped = {_occurrence_key(value, all_day=all_day) for value in _exdate_component_values(todo)}
+    found: list[tuple[timedelta, int]] = []
+    anchor: Any = None
+    try:
+        for value, used_up in _series_dates(todo):
+            anchor = value if anchor is None else anchor
+            if _occurrence_key(value, all_day=all_day) not in skipped:
+                # Same zone on both sides, so this is wall-clock time: a task
+                # at 09:00 stays at 09:00 across a daylight-saving change.
+                found.append((value - anchor, used_up))
+                if len(found) == 2:
+                    break
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise InvalidTaskDataError(
+            "This task's recurrence cannot be read, so its next date is unknown and nothing was "
+            "changed. Name recurrence in clear_fields of update_tasks to complete it for good."
+        ) from exc
+    return found
+
+
+def _moved_by(prop: Any, distance: timedelta) -> date | datetime:
+    """A stored date or time moved by a wall-clock distance, written in the zone it had."""
+    value = prop.dt
+    if not isinstance(value, datetime):
+        return value + timedelta(days=distance.days)
+    zone = _property_zone(prop)
+    local = _as_utc(value).astimezone(zone if _is_named_zone(zone) else get_default_timezone())
+    moved = _resolve_in_zone(local + distance)
+    if value.tzinfo is None:
+        return moved.replace(tzinfo=None)
+    return moved.astimezone(_wire_zone(zone))
 
 
 def _get_text(component, name: str) -> str | None:
@@ -1571,7 +2079,7 @@ def _extract_rrule(component) -> str | None:
     it back to the same textual form RFC 5545 (and Nextcloud Tasks) uses,
     rather than exposing icalendar's internal dict representation. This is
     the read side of `recurrence` - see `parse_rrule_text`/`TaskFields.recurrence`
-    for the write side (`create_task`/`update_task`).
+    for the write side (`create_tasks`/`update_tasks`).
     """
     rrule = component.get("rrule")
     if rrule is None:
@@ -1584,7 +2092,7 @@ def _extract_rrule(component) -> str | None:
 def extract_alarms(component) -> list[str]:
     """Extract VALARM subcomponents from an iCalendar component as reminder strings.
 
-    Returns each alarm's TRIGGER in the string format accepted by create_task /
+    Returns each alarm's TRIGGER in the string format accepted by create_tasks /
     create_event:
     - Relative trigger (timedelta): RFC 5545 duration string, e.g. "-PT30M", "-P1D",
       serialized via `_format_duration`. Equivalent spellings are normalized to
@@ -1704,6 +2212,16 @@ def _trigger_zone(prop: Any) -> timezone | ZoneInfo | None:
     return _resolve_tzid(str(tzid))
 
 
+class _ParsedTask(dict[str, Any]):
+    """A task dict that still knows its component.
+
+    `_expand_recurring_tasks` needs it: the dict's dates are strings in the
+    server's zone, and a series repeats in its own.
+    """
+
+    component: Any = None
+
+
 def parse_vtodo(component) -> dict[str, Any]:
     """Parse an icalendar VTODO component into the server's task dict.
 
@@ -1719,7 +2237,9 @@ def parse_vtodo(component) -> dict[str, Any]:
     percent = component.get("percent-complete")
     status = str(component.get("status", "NEEDS-ACTION")).upper()
     class_value = component.get("class")
-    return {
+    task = _ParsedTask()
+    task.component = component
+    task |= {
         "uid": str(component.get("uid")),
         "title": str(component.get("summary", "")),
         "start_date": _format_date_property(component, "dtstart"),
@@ -1727,6 +2247,7 @@ def parse_vtodo(component) -> dict[str, Any]:
         "priority": ical_priority_to_label(int(priority)) if priority is not None else None,
         "progress_percent": int(percent) if percent is not None else 0,
         "status": _ICAL_TASK_STATUS_TO_LABEL.get(status, "open"),
+        "completed_date": _format_date_property(component, "completed"),
         "visibility": (
             _ICAL_CLASS_TO_LABEL.get(str(class_value).upper()) if class_value is not None else None
         ),
@@ -1743,6 +2264,7 @@ def parse_vtodo(component) -> dict[str, Any]:
         "recurrence_id": None,
         "series_uid": None,
     }
+    return task
 
 
 def _to_comparable_datetime(value: str, *, end_of_day: bool) -> datetime:
@@ -1861,33 +2383,6 @@ def split_occurrence_uid(task_uid: str) -> tuple[str, str | None]:
     return series_uid, occurrence
 
 
-def _rule_from_task(anchor: date | datetime, rrule_text: str) -> tuple[Any, date | datetime] | None:
-    """A `dateutil` rule for a parsed task's series, or None if it can't be built.
-
-    The anchor arrives as the ISO string `parse_vtodo` produced, i.e. carrying a
-    bare numeric offset rather than the zone name the component actually uses.
-    Handing that straight to `dateutil` would generate every occurrence at that
-    one *fixed* offset, so an occurrence after the next DST transition would
-    come back an hour off the wall clock the series means - reintroducing on the
-    read side exactly the drift finding 5.7 removed on the write side. Attaching
-    the server's default zone (a real `ZoneInfo`, which recomputes its offset
-    per instant) instead keeps a "every Monday 09:00" series at 09:00 local
-    year-round.
-
-    This is exact for every task this server writes, since 5.7 anchors those to
-    the default zone. A series a foreign client anchored to some *other* zone is
-    expanded in the default zone instead, which differs only between the two
-    zones' transition dates - and `list_tasks` reports every timestamp in the
-    default zone anyway.
-    """
-    if isinstance(anchor, datetime):
-        anchor = anchor.astimezone(get_default_timezone())
-    try:
-        return rrulestr(rrule_text, dtstart=anchor), anchor
-    except (ValueError, TypeError, OverflowError):
-        return None  # a rule dateutil refuses expands to nothing we can trust
-
-
 def _due_instant(value: date | datetime) -> datetime:
     """Where an occurrence's due value sits on the timeline, for window checks."""
     return _as_utc(value) if isinstance(value, datetime) else local_midnight(value)
@@ -1904,8 +2399,8 @@ def _expand_recurring_tasks(
     CalDAV servers do not expand VTODO series the way they expand VEVENTs, so a
     recurring task used to appear exactly once in every listing - at its
     original due date, never again (finding 5.1). This computes the missing
-    occurrences client-side from the RRULE, using the same `dateutil` machinery
-    `_check_exdates_match_occurrences` already uses.
+    occurrences client-side, from the same `_series_dates` that skipping and
+    completing a date use.
 
     Bounded three ways, because an RRULE need not terminate:
 
@@ -1928,7 +2423,7 @@ def _expand_recurring_tasks(
     (nothing about an instance recurs), `series_uid` points at the stored task,
     and `uid` is a synthetic "<series uid>#<occurrence>" that every write path
     rejects by name (`split_occurrence_uid`). An instance is a read-only view of
-    one date in a series; `update_task`/`complete_task` act on series, and take
+    one date in a series; `update_tasks`/`complete_tasks` act on series, and take
     `series_uid`.
     """
     if window_end is None:
@@ -1936,6 +2431,10 @@ def _expand_recurring_tasks(
 
     expanded: list[dict[str, Any]] = []
     for task in tasks:
+        if task.get("status") == "completed":
+            # A completed series has run out of dates.
+            expanded.append(task)
+            continue
         occurrences = _occurrences_of(task, window_start=window_start, window_end=window_end)
         if occurrences is None:
             expanded.append(task)
@@ -1951,72 +2450,75 @@ def _occurrences_of(
     window_end: datetime,
 ) -> list[dict[str, Any]] | None:
     """The in-window instances of one recurring task, or None to leave it as is."""
-    rrule_text = task.get("recurrence")
-    due_text = task.get("due_date")
-    if not rrule_text or not due_text:
-        # No rule, or nothing due to place the occurrences on: a task with no
-        # DUE is excluded from a due-filtered listing either way.
+    component = getattr(task, "component", None)
+    if component is None or "rrule" not in component:
         return None
-
-    start_text = task.get("start_date")
-    try:
-        due_anchor = parse_datetime_input(due_text, keep_zone=True)
-        # RFC 5545 generates the recurrence set from DTSTART; DUE only rides
-        # along at a fixed distance from it. A DUE-only series is a foreign
-        # client's, and anchoring on DUE is the best reading available.
-        anchor = parse_datetime_input(start_text, keep_zone=True) if start_text else due_anchor
-    except InvalidTaskDataError:
+    due_prop = component.get("due")
+    due = getattr(due_prop, "dt", None)
+    if not isinstance(due, (date, datetime)):
+        # Nothing due to place the occurrences on: a task with no DUE is
+        # excluded from a due-filtered listing either way.
         return None
-    if type(anchor) is not type(due_anchor):
+    anchor: Any = _series_anchor(component)
+    all_day = not isinstance(anchor, datetime)
+    if all_day is isinstance(due, datetime):
         # An all-day start with a timed due (or vice versa) has no well-defined
         # offset between them - refuse rather than guess.
         return None
-
-    built = _rule_from_task(anchor, str(rrule_text))
-    if built is None:
-        return None
-    rule, anchor = built
-    all_day = not isinstance(anchor, datetime)
-    # How far DUE sits from DTSTART. Aware datetimes subtract as instants, so
-    # the two anchors' spellings do not matter; adding it back to an occurrence
-    # is wall-clock arithmetic in the occurrence's own zone, which is what keeps
-    # a "09:00 -> 17:00" task 09:00 -> 17:00 on both sides of a transition.
-    shift = due_anchor - anchor if start_text else timedelta(0)
-
-    skipped = set()
-    for entry in task.get("exception_dates") or []:
-        try:
-            value = parse_datetime_input(entry, keep_zone=True)
-        except InvalidTaskDataError:
-            continue  # an EXDATE this server cannot read cancels nothing
-        skipped.add(_occurrence_key(value, all_day=all_day))
-
+    skipped = {
+        _occurrence_key(value, all_day=all_day) for value in _exdate_component_values(component)
+    }
     instances: list[dict[str, Any]] = []
-    for index, occurrence in enumerate(rule):
-        if index >= _RECURRENCE_SCAN_LIMIT or len(instances) >= _TASK_EXPANSION_LIMIT:
-            break
-        occ_start: date | datetime = occurrence.date() if all_day else occurrence
-        occ_due = occ_start + shift
-        placed = _due_instant(occ_due)
-        if placed > window_end:
-            break  # occurrences ascend: nothing further can fall inside
-        if window_start is not None and placed < window_start:
-            continue  # before the window, and not one of this task's results
-        if _occurrence_key(occ_start, all_day=all_day) in skipped:
-            continue
-
-        occurrence_id = format_datetime_output(occ_start)
-        instance = dict(task)
-        instance["recurrence"] = None
-        instance["recurrence_id"] = occurrence_id
-        instance["exception_dates"] = []
-        instance["series_uid"] = task.get("uid")
-        instance["uid"] = f"{task.get('uid')}{_OCCURRENCE_UID_SEPARATOR}{occurrence_id}"
-        if start_text:
-            instance["start_date"] = occurrence_id
-        instance["due_date"] = format_datetime_output(occ_due)
-        instances.append(instance)
+    try:
+        for occ_start, _ in _series_dates(component):
+            if len(instances) >= _TASK_EXPANSION_LIMIT:
+                break
+            # The due date rides along by wall-clock distance, exactly as
+            # `complete_todo` moves it.
+            occ_due = _moved_by(due_prop, occ_start - anchor)
+            placed = _due_instant(occ_due)
+            if placed > window_end:
+                break  # occurrences ascend: nothing further can fall inside
+            if window_start is not None and placed < window_start:
+                continue  # before the window, and not one of this task's results
+            if _occurrence_key(occ_start, all_day=all_day) in skipped:
+                continue
+            instances.append(_instance_of(task, occ_start, occ_due))
+    except (ValueError, TypeError, OverflowError):
+        return None  # a rule dateutil refuses expands to nothing we can trust
     return instances
+
+
+def _instance_of(
+    task: dict[str, Any], occ_start: date | datetime, occ_due: date | datetime
+) -> dict[str, Any]:
+    """One date of a repeating task as a listing row."""
+    occurrence_id = format_datetime_output(occ_start)
+    instance = dict(task)
+    instance["recurrence"] = None
+    instance["recurrence_id"] = occurrence_id
+    instance["exception_dates"] = []
+    instance["series_uid"] = task.get("uid")
+    instance["uid"] = f"{task.get('uid')}{_OCCURRENCE_UID_SEPARATOR}{occurrence_id}"
+    if task.get("start_date"):
+        instance["start_date"] = occurrence_id
+    instance["due_date"] = format_datetime_output(occ_due)
+    return instance
+
+
+#: What `missing` in list_tasks and list_events can ask for.
+MISSING_FIELDS = ("reminders", "tags", "visibility")
+
+
+def without_values(rows: list[dict[str, Any]], missing: list[str] | None) -> list[dict[str, Any]]:
+    """Keep the parsed tasks or events on which every field named in `missing` is empty."""
+    unknown = sorted(set(missing or ()) - set(MISSING_FIELDS))
+    if unknown:
+        raise InvalidTaskDataError(
+            f"Unknown missing entries: {', '.join(unknown)}. "
+            f"Expected any of: {', '.join(MISSING_FIELDS)}."
+        )
+    return [row for row in rows if not any(row.get(name) for name in missing or ())]
 
 
 def filter_tasks(
@@ -2028,10 +2530,8 @@ def filter_tasks(
     tag: str | None = None,
     search_text: str | None = None,
     limit: int | None = None,
-    without_reminder: bool = False,
-    without_visibility: bool = False,
-    without_tags: bool = False,
-    uid_regex: str | None = None,
+    missing: list[str] | None = None,
+    completed_after: str | None = None,
 ) -> list[dict[str, Any]]:
     """Filter already-`parse_vtodo`-parsed task dicts and sort them.
 
@@ -2043,15 +2543,10 @@ def filter_tasks(
     `title` and `notes` (skipping None values); both compare case- and
     spelling-insensitively (see `_fold`).
 
-    `without_reminder`/`without_visibility`/`without_tags` keep only tasks whose
-    `reminders` list is empty / whose `visibility` is None (no readable
-    CLASS) / whose `tags` list is empty. `uid_regex` keeps only tasks whose
-    stored `uid` contains a match for the given regular expression
-    (`re.search`, case-sensitive - anchor with ^...$ for a full match; an
-    unparsable pattern raises `InvalidTaskDataError`). All four are properties
-    of the stored task, so they are applied *before* recurrence expansion:
-    `uid_regex` matches the series' own uid, never the synthetic
-    "<uid>#<occurrence>" uid of an expanded row.
+    `missing` keeps only tasks on which every named field is empty, see
+    `without_values`. `completed_after` keeps only tasks completed at or after
+    that date/time. Both are properties of the stored task, so they are applied
+    *before* recurrence expansion.
 
     An empty string means "no filter" for every one of them, due bounds included -
     clients spell an unset argument that way, and these used to disagree about it
@@ -2073,19 +2568,16 @@ def filter_tasks(
             )
         tasks = [task for task in tasks if task.get("priority") == priority]
 
-    if uid_regex:
-        try:
-            uid_pattern = re.compile(uid_regex)
-        except re.error as exc:
-            raise InvalidTaskDataError(f"Invalid uid_regex '{uid_regex}': {exc}.") from exc
-        tasks = [task for task in tasks if uid_pattern.search(str(task.get("uid") or ""))]
+    tasks = without_values(tasks, missing)
 
-    if without_reminder:
-        tasks = [task for task in tasks if not task.get("reminders")]
-    if without_visibility:
-        tasks = [task for task in tasks if task.get("visibility") is None]
-    if without_tags:
-        tasks = [task for task in tasks if not task.get("tags")]
+    if completed_after:
+        completed_bound = _to_comparable_datetime(completed_after, end_of_day=False)
+        tasks = [
+            task
+            for task in tasks
+            if (done := _task_due_instant(task.get("completed_date"))) is not None
+            and done >= completed_bound
+        ]
 
     before_bound = _to_comparable_datetime(due_before, end_of_day=True) if due_before else None
     after_bound = _to_comparable_datetime(due_after, end_of_day=False) if due_after else None

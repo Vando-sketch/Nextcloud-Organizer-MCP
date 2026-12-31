@@ -117,14 +117,18 @@ async def call_tools(base_url: str, access_token: str, list_name: str) -> None:
         step("create a task, read it back, delete it")
         title = f"docker-e2e {uuid.uuid4()}"
         created = (
-            await client.call_tool("create_task", {"list_name": list_name, "title": title})
+            await client.call_tool(
+                "create_tasks", {"list_name": list_name, "tasks": [{"title": title}]}
+            )
         ).data
-        task_uid = created["uid"]
+        task_uid = created["tasks"][0]["uid"]
         try:
             tasks = (await client.call_tool("list_tasks", {"list_names": [list_name]})).data
             assert any(task["uid"] == task_uid for task in tasks), "created task not listed"
         finally:
-            await client.call_tool("delete_task", {"list_name": list_name, "task_uid": task_uid})
+            await client.call_tool(
+                "delete_tasks", {"list_name": list_name, "task_uids": [task_uid]}
+            )
 
 
 def main() -> int:

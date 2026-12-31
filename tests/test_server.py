@@ -4,16 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import threading
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 from zoneinfo import ZoneInfo
 
 import pytest
 from fastmcp import FastMCP
-from fastmcp.exceptions import ToolError
+from fastmcp.exceptions import ToolError, ValidationError
 
 from nextcloud_organizer_mcp import event_mapping, mapping
 from nextcloud_organizer_mcp.caldav_client import CalDavService
@@ -23,6 +25,7 @@ from nextcloud_organizer_mcp.errors import (
     CalendarNotFoundError,
     FileAccessDeniedError,
     InvalidEventDataError,
+    InvalidTaskDataError,
     NoteNotFoundError,
     TaskListAlreadyExistsError,
     TaskListNotFoundError,
@@ -38,7 +41,7 @@ def _run(coro):
     return asyncio.run(coro)
 
 
-# Building the server (schema generation for ~50 tools) costs ~50 ms, which
+# Building the server (schema generation for ~40 tools) costs ~50 ms, which
 # dominated this module when done per test. So the server and the two fake
 # services are built once per module, and `_reset_fakes` (autouse) wipes every
 # recorded call, return_value and side_effect on them before each test. The tool
@@ -55,10 +58,43 @@ def fake_notes_service() -> MagicMock:
     return MagicMock(spec=NotesService)
 
 
+#: The service methods behind the tools that answer with rows of changed objects.
+_ROW_METHODS = {
+    "tasks": ("create_tasks", "update_tasks", "complete_tasks", "move_tasks", "delete_tasks"),
+    "events": (
+        "create_events",
+        "update_events",
+        "move_events",
+        "delete_events",
+        "respond_to_event",
+        "link_task_to_event",
+    ),
+}
+_NOTE_METHODS = (
+    "create_notes",
+    "update_notes",
+    "append_note",
+    "replace_in_note",
+    "replace_note_section",
+    "delete_notes",
+)
+
+
 @pytest.fixture(autouse=True)
 def _reset_fakes(fake_service, fake_notes_service):
     for fake in (fake_service, fake_notes_service):
         fake.reset_mock(return_value=True, side_effect=True)
+    for key, methods in _ROW_METHODS.items():
+        for method in methods:
+            getattr(fake_service, method).return_value = {key: []}
+    for method in _NOTE_METHODS:
+        getattr(fake_notes_service, method).return_value = {"notes": []}
+
+
+def _call_tool(tool, **arguments):
+    """Call a tool as a client does, with its inputs validated, and return the result."""
+    result = _run(tool.run(arguments)).structured_content
+    return result["result"] if set(result) == {"result"} else result
 
 
 @pytest.fixture(scope="module")
@@ -82,60 +118,68 @@ def tools(tmp_path_factory, fake_service, fake_notes_service):
     return {tool.name: tool for tool in asyncio.run(mcp.list_tools())}
 
 
+READ_ONLY_TOOLS = {
+    "list_task_lists",
+    "list_tasks",
+    "get_task",
+    "list_calendars",
+    "list_events",
+    "get_event",
+    "get_agenda",
+    "list_tags",
+    "get_free_busy",
+    "list_calendar_shares",
+    "list_trash",
+    "export_calendar",
+    "list_notes",
+    "get_note",
+}
+
+WRITING_TOOLS = {
+    "create_task_list",
+    "rename_task_list",
+    "delete_task_list",
+    "create_tasks",
+    "update_tasks",
+    "complete_tasks",
+    "move_tasks",
+    "delete_tasks",
+    "create_calendar",
+    "update_calendar",
+    "delete_calendar",
+    "create_events",
+    "update_events",
+    "move_events",
+    "delete_events",
+    "respond_to_event",
+    "link_task_to_event",
+    "share_calendar",
+    "unshare_calendar",
+    "restore_from_trash",
+    "import_ics",
+    "create_notes",
+    "update_notes",
+    "append_to_note",
+    "replace_in_note",
+    "update_note_section",
+    "delete_notes",
+}
+
+_FILE_TOOLS = {"list_files", "read_file", "search_files"}
+
+
 def test_all_tools_registered(tools):
-    assert set(tools) == {
-        "list_task_lists",
-        "create_task_list",
-        "delete_task_list",
-        "rename_task_list",
-        "list_tasks",
-        "get_task",
-        "create_task",
-        "update_task",
-        "complete_task",
-        "delete_task",
-        "move_task",
-        "update_tasks",
-        "delete_tasks",
-        "move_tasks",
-        "list_calendars",
-        "create_calendar",
-        "delete_calendar",
-        "update_calendar",
-        "list_events",
-        "get_event",
-        "create_event",
-        "create_birthday",
-        "update_event",
-        "update_events",
-        "update_exdates",
-        "delete_event",
-        "delete_events",
-        "move_event",
-        "respond_to_event",
-        "link_task_to_event",
-        "list_events_for_task",
-        "create_event_from_task",
-        "get_agenda",
-        "list_tags",
-        "get_free_busy",
-        "share_calendar",
-        "unshare_calendar",
-        "list_calendar_shares",
-        "list_trash",
-        "restore_from_trash",
-        "export_calendar",
-        "import_ics",
-        "list_notes",
-        "get_note",
-        "create_note",
-        "update_note",
-        "replace_in_note",
-        "update_note_section",
-        "append_to_note",
-        "search_notes",
-        "delete_note",
-    }
+    assert len(READ_ONLY_TOOLS | WRITING_TOOLS) == 41
+    assert set(tools) == READ_ONLY_TOOLS | WRITING_TOOLS
+    read_only = {name for name, tool in tools.items() if tool.annotations.read_only_hint}
+    assert read_only == READ_ONLY_TOOLS
+
+
+def test_file_tools_add_exactly_three_read_only_tools(file_tools):
+    registered, _ = file_tools
+    assert set(registered) == READ_ONLY_TOOLS | WRITING_TOOLS | _FILE_TOOLS
+    read_only = {name for name, tool in registered.items() if tool.annotations.read_only_hint}
+    assert read_only == READ_ONLY_TOOLS | _FILE_TOOLS
 
 
 def test_all_tools_use_ascii_parameter_names(tools):
@@ -145,33 +189,67 @@ def test_all_tools_use_ascii_parameter_names(tools):
             assert prop_name.isascii(), f"{tool_name}.{prop_name} is not ASCII"
 
 
+def _schema_descriptions(node):
+    """Every "description" text anywhere in a tool's input schema."""
+    if isinstance(node, dict):
+        if isinstance(node.get("description"), str):
+            yield node["description"]
+        for value in node.values():
+            yield from _schema_descriptions(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _schema_descriptions(value)
+
+
+def test_no_description_explains_an_input_twice(file_tools):
+    """Inputs are explained once, in the schema. The tool text does not repeat it."""
+    registered, _ = file_tools
+    for name, tool in registered.items():
+        description = " ".join(tool.description.split())
+        assert "Args:" not in description, name
+        for text in _schema_descriptions(tool.parameters):
+            assert " ".join(text.split()) not in description, f"{name} repeats: {text}"
+
+
 @pytest.mark.parametrize(
     ("tool_name", "properties", "required"),
     [
-        ("create_task_list", {"display_name"}, {"display_name"}),
-        ("delete_task_list", {"list_name"}, {"list_name"}),
-        ("rename_task_list", {"list_name", "new_display_name"}, {"list_name", "new_display_name"}),
-        ("create_note", None, {"title"}),
-        ("get_note", None, {"note_id"}),
-        ("delete_note", None, {"note_id"}),
+        ("create_task_list", {"name"}, {"name"}),
+        ("delete_task_list", {"list_name", "with_tasks"}, {"list_name"}),
+        ("rename_task_list", {"list_name", "new_name"}, {"list_name", "new_name"}),
+        ("create_tasks", {"list_name", "tasks"}, {"list_name", "tasks"}),
+        ("complete_tasks", {"list_name", "task_uids"}, {"list_name", "task_uids"}),
+        ("create_events", {"calendar_name", "events"}, {"calendar_name", "events"}),
+        ("create_notes", {"notes"}, {"notes"}),
+        ("get_note", {"note_id"}, {"note_id"}),
+        ("delete_notes", {"note_ids"}, {"note_ids"}),
     ],
 )
 def test_tool_schema_properties_and_required(tools, tool_name, properties, required):
     schema = tools[tool_name].parameters
-    if properties is not None:
-        assert set(schema["properties"]) == properties
+    assert set(schema["properties"]) == properties
     assert set(schema["required"]) == required
 
 
-def test_create_task_schema_exposes_optional_fields(tools):
-    schema = tools["create_task"].parameters
-    assert {"due_date", "priority", "parent_task", "status"} <= set(schema["properties"])
-    assert schema["required"] == ["list_name", "title"]
+def _item_schema(tool, param):
+    items = tool.parameters["properties"][param]["items"]
+    if "$ref" in items:
+        return tool.parameters["$defs"][items["$ref"].rsplit("/", 1)[1]]
+    return items
 
 
-def test_update_task_has_clear_fields_parameter(tools):
-    schema = tools["update_task"].parameters
+def test_create_tasks_schema_exposes_optional_fields(tools):
+    item = _item_schema(tools["create_tasks"], "tasks")
+    assert {"due_date", "priority", "parent_task", "status", "recurrence"} <= set(
+        item["properties"]
+    )
+    assert item["required"] == ["title"]
+
+
+def test_update_tasks_has_clear_fields_parameter(tools):
+    schema = tools["update_tasks"].parameters
     assert "clear_fields" in schema["properties"]
+    assert set(schema["required"]) == {"list_name", "task_uids"}
 
 
 def test_get_task_delegates_to_service(tools, fake_service):
@@ -181,14 +259,32 @@ def test_get_task_delegates_to_service(tools, fake_service):
     fake_service.get_task.assert_called_once_with("Personal", "abc")
 
 
+def test_get_task_leaves_out_empty_values_but_keeps_long_notes(tools, fake_service):
+    fake_service.get_task.return_value = {
+        "uid": "abc",
+        "notes": "n" * 300,
+        "tags": [],
+        "url": None,
+        "progress_percent": 0,
+    }
+    result = _run(tools["get_task"].fn("Personal", "abc"))
+    assert result == {"uid": "abc", "notes": "n" * 300, "progress_percent": 0}
+
+
 # --- Notes tools ---
 
 
 def test_list_notes_delegates_to_notes_service(tools, fake_notes_service):
-    fake_notes_service.list_notes.return_value = [{"id": 1, "title": "Project X"}]
+    fake_notes_service.list_notes.return_value = [{"id": 1, "title": "Project X", "category": ""}]
     result = _run(tools["list_notes"].fn("Work"))
     assert result == [{"id": 1, "title": "Project X"}]
-    fake_notes_service.list_notes.assert_called_once_with("Work")
+    fake_notes_service.list_notes.assert_called_once_with("Work", None)
+
+
+def test_list_notes_passes_search_text_through(tools, fake_notes_service):
+    fake_notes_service.list_notes.return_value = []
+    _run(tools["list_notes"].fn("Work", "Project"))
+    fake_notes_service.list_notes.assert_called_once_with("Work", "Project")
 
 
 def test_get_note_delegates_to_notes_service(tools, fake_notes_service):
@@ -198,69 +294,84 @@ def test_get_note_delegates_to_notes_service(tools, fake_notes_service):
     fake_notes_service.get_note.assert_called_once_with(1)
 
 
-def test_create_note_builds_note_fields(tools, fake_notes_service):
-    fake_notes_service.create_note.return_value = {"id": 2}
-    result = _run(tools["create_note"].fn("Project X", "Work", "First Note", True))
-    assert result == {"id": 2}
-    fields = fake_notes_service.create_note.call_args[0][0]
+def test_get_note_keeps_empty_content(tools, fake_notes_service):
+    fake_notes_service.get_note.return_value = {"id": 1, "content": "", "favorite": False}
+    assert _run(tools["get_note"].fn(1)) == {"id": 1, "content": "", "favorite": False}
+
+
+def test_create_notes_builds_note_fields(tools, fake_notes_service):
+    fake_notes_service.create_notes.return_value = {"notes": [{"id": 2, "category": ""}]}
+    result = _call_tool(
+        tools["create_notes"],
+        notes=[{"title": "Project X", "category": "Work", "content": "Text", "favorite": True}],
+    )
+    assert result == {"notes": [{"id": 2}]}
+    (fields,) = fake_notes_service.create_notes.call_args[0][0]
     assert fields.title == "Project X"
     assert fields.category == "Work"
-    assert fields.content == "First Note"
+    assert fields.content == "Text"
     assert fields.favorite is True
 
 
-def test_update_note_only_sets_given_fields(tools, fake_notes_service):
-    fake_notes_service.update_note.return_value = {"id": 2}
-    result = _run(tools["update_note"].fn(2, title="New title"))
-    assert result == {"id": 2}
-    note_id, fields = fake_notes_service.update_note.call_args[0]
-    assert note_id == 2
+def test_update_notes_only_sets_given_fields(tools, fake_notes_service):
+    _run(tools["update_notes"].fn([2], title="New title"))
+    note_ids, fields, clear = fake_notes_service.update_notes.call_args[0]
+    assert note_ids == [2]
     assert fields.title == "New title"
     assert fields.category is None
     assert fields.content is None
     assert fields.favorite is None
+    assert clear == ()
+
+
+def test_update_notes_ignores_empty_inputs_and_passes_clear_fields(tools, fake_notes_service):
+    _call_tool(
+        tools["update_notes"],
+        note_ids=[2],
+        title="",
+        content="",
+        category="",
+        favorite=False,
+        clear_fields=["category"],
+    )
+    _, fields, clear = fake_notes_service.update_notes.call_args[0]
+    assert (fields.title, fields.content, fields.category) == (None, None, None)
+    assert fields.favorite is False
+    assert list(clear) == ["category"]
 
 
 def test_replace_in_note_delegates_to_notes_service(tools, fake_notes_service):
-    fake_notes_service.replace_in_note.return_value = {"id": 2, "content": "New_text"}
+    fake_notes_service.replace_in_note.return_value = {"notes": [{"id": 2}]}
     result = _run(tools["replace_in_note"].fn(2, "Old_text", "New_text"))
-    assert result == {"id": 2, "content": "New_text"}
+    assert result == {"notes": [{"id": 2}]}
     fake_notes_service.replace_in_note.assert_called_once_with(2, "Old_text", "New_text")
 
 
 def test_update_note_section_delegates_to_notes_service(tools, fake_notes_service):
-    fake_notes_service.replace_note_section.return_value = {"id": 2, "content": "## A\n\nNeu"}
+    fake_notes_service.replace_note_section.return_value = {"notes": [{"id": 2}]}
     result = _run(tools["update_note_section"].fn(2, "## A", "## A\n\nNeu"))
-    assert result == {"id": 2, "content": "## A\n\nNeu"}
+    assert result == {"notes": [{"id": 2}]}
     fake_notes_service.replace_note_section.assert_called_once_with(2, "## A", "## A\n\nNeu")
 
 
 def test_append_to_note_delegates_to_notes_service(tools, fake_notes_service):
-    fake_notes_service.append_note.return_value = {"id": 2, "content": "Old_text\n\nNeu"}
+    fake_notes_service.append_note.return_value = {"notes": [{"id": 2}]}
     result = _run(tools["append_to_note"].fn(2, "New_text"))
-    assert result == {"id": 2, "content": "Old_text\n\nNeu"}
+    assert result == {"notes": [{"id": 2}]}
     fake_notes_service.append_note.assert_called_once_with(2, "New_text")
 
 
-def test_search_notes_delegates_to_notes_service(tools, fake_notes_service):
-    fake_notes_service.search_notes.return_value = [{"id": 1, "title": "Project X"}]
-    result = _run(tools["search_notes"].fn("Project", "Work"))
-    assert result == [{"id": 1, "title": "Project X"}]
-    fake_notes_service.search_notes.assert_called_once_with("Project", "Work")
+def test_delete_notes_delegates_to_notes_service(tools, fake_notes_service):
+    fake_notes_service.delete_notes.return_value = {"notes": [{"id": 2, "title": "Old"}]}
+    result = _run(tools["delete_notes"].fn([2]))
+    assert result == {"notes": [{"id": 2, "title": "Old"}]}
+    fake_notes_service.delete_notes.assert_called_once_with([2])
 
 
-def test_delete_note_delegates_to_notes_service(tools, fake_notes_service):
-    result = _run(tools["delete_note"].fn(2))
-    assert result == {"id": 2}
-    fake_notes_service.delete_note.assert_called_once_with(2)
-
-
-def test_delete_note_not_found_becomes_clean_tool_error(tools, fake_notes_service):
-    fake_notes_service.delete_note.side_effect = NoteNotFoundError(
-        "The requested note was not found."
-    )
+def test_delete_notes_not_found_becomes_clean_tool_error(tools, fake_notes_service):
+    fake_notes_service.delete_notes.side_effect = NoteNotFoundError("Note 999 was not found.")
     with pytest.raises(ToolError, match="was not found"):
-        _run(tools["delete_note"].fn(999))
+        _run(tools["delete_notes"].fn([999]))
 
 
 def test_note_not_found_becomes_clean_tool_error(tools, fake_notes_service):
@@ -281,19 +392,19 @@ def test_get_task_returns_recurrence_field(tools, fake_service):
     assert result["recurrence"] == "FREQ=WEEKLY"
 
 
+# --- Task lists ---
+
+
 def test_list_task_lists_delegates_to_service(tools, fake_service):
-    fake_service.list_task_lists.return_value = [{"name": "Personal", "url": "https://x/"}]
+    fake_service.list_task_lists.return_value = [{"name": "Personal", "read_only": False}]
     result = _run(tools["list_task_lists"].fn())
-    assert result == [{"name": "Personal", "url": "https://x/"}]
+    assert result == [{"name": "Personal", "read_only": False}]
 
 
 def test_create_task_list_delegates_to_service(tools, fake_service):
-    fake_service.create_task_list.return_value = {
-        "name": "Groceries",
-        "url": "https://x/groceries/",
-    }
-    result = _run(tools["create_task_list"].fn(display_name="Groceries"))
-    assert result == {"name": "Groceries", "url": "https://x/groceries/"}
+    fake_service.create_task_list.return_value = {"name": "Groceries"}
+    result = _run(tools["create_task_list"].fn(name="Groceries"))
+    assert result == {"name": "Groceries"}
     fake_service.create_task_list.assert_called_once_with("Groceries")
 
 
@@ -302,13 +413,15 @@ def test_create_task_list_conflict_becomes_clean_tool_error(tools, fake_service)
         "A task list named 'Groceries' already exists."
     )
     with pytest.raises(ToolError, match="Groceries"):
-        _run(tools["create_task_list"].fn(display_name="Groceries"))
+        _run(tools["create_task_list"].fn(name="Groceries"))
 
 
-def test_delete_task_list_delegates_to_service(tools, fake_service):
-    result = _run(tools["delete_task_list"].fn(list_name="Groceries"))
-    assert result == {"list_name": "Groceries"}
-    fake_service.delete_task_list.assert_called_once_with("Groceries")
+@pytest.mark.parametrize("with_tasks", [False, True])
+def test_delete_task_list_delegates_to_service(tools, fake_service, with_tasks):
+    fake_service.delete_task_list.return_value = {"name": "Groceries", "tasks": 0}
+    result = _call_tool(tools["delete_task_list"], list_name="Groceries", with_tasks=with_tasks)
+    assert result == {"name": "Groceries", "tasks": 0}
+    fake_service.delete_task_list.assert_called_once_with("Groceries", with_tasks)
 
 
 def test_delete_task_list_not_found_becomes_clean_tool_error(tools, fake_service):
@@ -320,12 +433,9 @@ def test_delete_task_list_not_found_becomes_clean_tool_error(tools, fake_service
 
 
 def test_rename_task_list_delegates_to_service(tools, fake_service):
-    fake_service.rename_task_list.return_value = {
-        "name": "Shopping",
-        "url": "https://x/groceries/",
-    }
-    result = _run(tools["rename_task_list"].fn(list_name="Groceries", new_display_name="Shopping"))
-    assert result == {"name": "Shopping", "url": "https://x/groceries/"}
+    fake_service.rename_task_list.return_value = {"name": "Shopping"}
+    result = _run(tools["rename_task_list"].fn(list_name="Groceries", new_name="Shopping"))
+    assert result == {"name": "Shopping"}
     fake_service.rename_task_list.assert_called_once_with("Groceries", "Shopping")
 
 
@@ -334,7 +444,7 @@ def test_rename_task_list_conflict_becomes_clean_tool_error(tools, fake_service)
         "A task list named 'Shopping' already exists."
     )
     with pytest.raises(ToolError, match="Shopping"):
-        _run(tools["rename_task_list"].fn(list_name="Groceries", new_display_name="Shopping"))
+        _run(tools["rename_task_list"].fn(list_name="Groceries", new_name="Shopping"))
 
 
 def test_rename_task_list_not_found_becomes_clean_tool_error(tools, fake_service):
@@ -342,25 +452,25 @@ def test_rename_task_list_not_found_becomes_clean_tool_error(tools, fake_service
         "Task list 'Groceries' was not found."
     )
     with pytest.raises(ToolError, match="Groceries"):
-        _run(tools["rename_task_list"].fn(list_name="Groceries", new_display_name="Shopping"))
+        _run(tools["rename_task_list"].fn(list_name="Groceries", new_name="Shopping"))
+
+
+# --- list_tasks ---
+
+_NO_TASK_FILTERS = {
+    "priority": None,
+    "tag": None,
+    "search_text": None,
+    "missing": None,
+    "completed_after": None,
+}
 
 
 def test_list_tasks_passes_only_open_through(tools, fake_service):
     fake_service.list_tasks.return_value = []
-    _run(tools["list_tasks"].fn("Personal", only_open=False))
+    _call_tool(tools["list_tasks"], list_names="Personal", only_open=False)
     fake_service.list_tasks.assert_called_once_with(
-        list_names=["Personal"],
-        only_open=False,
-        due_before=None,
-        due_after=None,
-        priority=None,
-        tag=None,
-        search_text=None,
-        without_reminder=False,
-        without_visibility=False,
-        without_tags=False,
-        uid_regex=None,
-        limit=None,
+        ["Personal"], False, None, None, None, **_NO_TASK_FILTERS
     )
 
 
@@ -378,37 +488,16 @@ def test_list_tasks_passes_filter_params_through(tools, fake_service):
         )
     )
     fake_service.list_tasks.assert_called_once_with(
-        list_names=["Personal"],
-        only_open=True,
-        due_before="2026-08-01",
-        due_after="2026-07-01",
+        ["Personal"],
+        True,
+        "2026-08-01",
+        "2026-07-01",
+        5,
         priority="high",
         tag="work",
         search_text="test",
-        without_reminder=False,
-        without_visibility=False,
-        without_tags=False,
-        uid_regex=None,
-        limit=5,
-    )
-
-
-def test_list_tasks_deprecated_list_name_alias_works(tools, fake_service):
-    fake_service.list_tasks.return_value = []
-    _run(tools["list_tasks"].fn(list_name="Personal"))
-    fake_service.list_tasks.assert_called_once_with(
-        list_names=["Personal"],
-        only_open=True,
-        due_before=None,
-        due_after=None,
-        priority=None,
-        tag=None,
-        search_text=None,
-        without_reminder=False,
-        without_visibility=False,
-        without_tags=False,
-        uid_regex=None,
-        limit=None,
+        missing=None,
+        completed_after=None,
     )
 
 
@@ -417,72 +506,53 @@ def test_list_tasks_passes_cleanup_filters_through(tools, fake_service):
     _run(
         tools["list_tasks"].fn(
             list_names=["Personal"],
-            without_reminder=True,
-            without_visibility=True,
-            without_tags=True,
-            uid_regex="^[A-F0-9-]+$",
+            missing=["reminders", "visibility", "tags"],
+            completed_after="2026-07-01",
         )
     )
     fake_service.list_tasks.assert_called_once_with(
-        list_names=["Personal"],
-        only_open=True,
-        due_before=None,
-        due_after=None,
+        ["Personal"],
+        True,
+        None,
+        None,
+        None,
         priority=None,
         tag=None,
         search_text=None,
-        without_reminder=True,
-        without_visibility=True,
-        without_tags=True,
-        uid_regex="^[A-F0-9-]+$",
-        limit=None,
+        missing=["reminders", "visibility", "tags"],
+        completed_after="2026-07-01",
     )
 
 
-def test_list_tasks_both_list_name_and_list_names_raises_error(tools, fake_service):
-    with pytest.raises(ToolError, match="list_name is the deprecated alias of list_names"):
-        _run(tools["list_tasks"].fn(list_name="Personal", list_names=["Work"]))
-    # The conflict is refused, not resolved: neither argument silently wins.
-    fake_service.list_tasks.assert_not_called()
-
-
-def test_list_tasks_tool_filters_added_after_limit_are_keyword_only(tools):
-    """Same positional prefix as `CalDavService.list_tasks`, for the same reason.
+def test_list_tasks_service_filters_after_limit_are_keyword_only():
+    """The tool passes the first five arguments by position.
 
     A filter inserted before `limit` rebinds a positional caller's value
     without a word; keeping everything after `limit` keyword-only makes that
     impossible.
     """
-    params = inspect.signature(tools["list_tasks"].fn).parameters
+    params = inspect.signature(CalDavService.list_tasks).parameters
     positional = [
         name for name, p in params.items() if p.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
     ]
 
-    assert positional == ["list_names", "only_open", "due_before", "due_after", "limit"]
-    assert all(
-        params[name].kind is inspect.Parameter.KEYWORD_ONLY
-        for name in (
-            "priority",
-            "tag",
-            "search_text",
-            "without_reminder",
-            "without_visibility",
-            "without_tags",
-            "uid_regex",
-            "list_name",
-        )
-    )
+    assert positional == ["self", "list_names", "only_open", "due_before", "due_after", "limit"]
+    assert all(params[name].kind is inspect.Parameter.KEYWORD_ONLY for name in _NO_TASK_FILTERS)
 
 
 def test_list_tasks_tool_still_exposes_every_filter_to_clients(tools):
-    """Keyword-only parameters must still reach the MCP schema clients read."""
+    """Every filter must reach the MCP schema clients read."""
     properties = tools["list_tasks"].parameters["properties"]
 
-    assert {"list_names", "only_open", "due_before", "due_after", "limit"} <= set(properties)
-    assert {"priority", "tag", "search_text", "list_name"} <= set(properties)
-    assert {"without_reminder", "without_visibility", "without_tags", "uid_regex"} <= set(
-        properties
-    )
+    assert set(properties) == {
+        "list_names",
+        "only_open",
+        "due_before",
+        "due_after",
+        "limit",
+        "fields",
+        *_NO_TASK_FILTERS,
+    }
 
 
 def test_no_tool_param_with_a_default_is_required_in_the_schema(tools):
@@ -504,221 +574,120 @@ def test_no_tool_param_with_a_default_is_required_in_the_schema(tools):
     assert offenders == []
 
 
-def test_create_task_maps_params_to_service_call(tools, fake_service):
-    fake_service.create_task.return_value = "new-uid"
-    result = _run(
-        tools["create_task"].fn(
-            list_name="Personal",
-            title="New task",
-            due_date="2026-07-20",
-            priority="high",
-            parent_task="parent-uid",
-        )
-    )
-    assert result == {"uid": "new-uid"}
-    args, _ = fake_service.create_task.call_args
-    list_name, fields = args
+# --- Changing tasks ---
+
+
+def _created_task_fields(fake_service):
+    list_name, (fields,) = fake_service.create_tasks.call_args[0]
     assert list_name == "Personal"
+    return fields
+
+
+def test_create_tasks_maps_params_to_service_call(tools, fake_service):
+    fake_service.create_tasks.return_value = {"tasks": [{"uid": "new-uid"}]}
+    result = _call_tool(
+        tools["create_tasks"],
+        list_name="Personal",
+        tasks=[
+            {
+                "title": "New task",
+                "due_date": "2026-07-20",
+                "priority": "high",
+                "parent_task": "parent-uid",
+            }
+        ],
+    )
+    assert result == {"tasks": [{"uid": "new-uid"}]}
+    fields = _created_task_fields(fake_service)
     assert fields.title == "New task"
     assert fields.due_date == "2026-07-20"
     assert fields.priority == "high"
     assert fields.parent_task == "parent-uid"
 
 
-def test_create_task_passes_recurrence(tools, fake_service):
-    fake_service.create_task.return_value = "new-uid"
-    _run(
-        tools["create_task"].fn(
-            list_name="Personal",
-            title="Take out the trash",
-            due_date="2026-07-20",
-            recurrence="FREQ=WEEKLY;BYDAY=MO",
-        )
+def test_create_tasks_passes_recurrence(tools, fake_service):
+    _call_tool(
+        tools["create_tasks"],
+        list_name="Personal",
+        tasks=[
+            {
+                "title": "Take out the trash",
+                "due_date": "2026-07-20",
+                "recurrence": "FREQ=WEEKLY;BYDAY=MO",
+            }
+        ],
     )
-    args, _ = fake_service.create_task.call_args
-    _, fields = args
-    assert fields.recurrence == "FREQ=WEEKLY;BYDAY=MO"
+    assert _created_task_fields(fake_service).recurrence == "FREQ=WEEKLY;BYDAY=MO"
 
 
-def test_create_task_passes_status(tools, fake_service):
+def test_create_tasks_passes_status(tools, fake_service):
     """Importing an already-finished task must be one call, not create+complete."""
-    fake_service.create_task.return_value = "new-uid"
-    _run(
-        tools["create_task"].fn(
-            list_name="Personal",
-            title="Already done",
-            status="completed",
-        )
+    _call_tool(
+        tools["create_tasks"],
+        list_name="Personal",
+        tasks=[{"title": "Already done", "status": "completed"}],
     )
-    args, _ = fake_service.create_task.call_args
-    _, fields = args
-    assert fields.status == "completed"
+    assert _created_task_fields(fake_service).status == "completed"
 
 
-def test_create_task_status_defaults_to_unset(tools, fake_service):
-    fake_service.create_task.return_value = "new-uid"
-    _run(tools["create_task"].fn(list_name="Personal", title="Open task"))
-    args, _ = fake_service.create_task.call_args
-    _, fields = args
-    assert fields.status is None
+def test_create_tasks_status_defaults_to_unset(tools, fake_service):
+    _call_tool(tools["create_tasks"], list_name="Personal", tasks=[{"title": "Open task"}])
+    assert _created_task_fields(fake_service).status is None
 
 
-def test_update_task_passes_recurrence(tools, fake_service):
-    _run(tools["update_task"].fn("Personal", "task-uid", recurrence="FREQ=DAILY"))
-    args, _ = fake_service.update_task.call_args
-    _, _, fields = args
-    assert fields.recurrence == "FREQ=DAILY"
+def _updated_task_fields(fake_service):
+    list_name, task_uids, fields = fake_service.update_tasks.call_args[0]
+    assert (list_name, task_uids) == ("Personal", ["task-uid"])
+    return fields
 
 
-def test_update_task_passes_status(tools, fake_service):
-    """The reopen path has to survive the tool layer, not just the mapping."""
-    _run(tools["update_task"].fn("Personal", "task-uid", status="open"))
-    args, _ = fake_service.update_task.call_args
-    _, _, fields = args
-    assert fields.status == "open"
-
-
-def test_update_task_passes_clear_fields_recurrence_as_clear(tools, fake_service):
-    _run(tools["update_task"].fn("Personal", "task-uid", clear_fields=["recurrence"]))
-    args, _ = fake_service.update_task.call_args
-    _, _, fields = args
-    assert fields.clear == ("recurrence",)
-
-
-def test_update_task_returns_uid(tools, fake_service):
-    result = _run(tools["update_task"].fn("Personal", "task-uid", title="New_text"))
-    assert result == {"uid": "task-uid"}
-    fake_service.update_task.assert_called_once()
-    args, _ = fake_service.update_task.call_args
-    list_name, task_uid, fields = args
-    assert list_name == "Personal"
-    assert task_uid == "task-uid"
-    assert fields.title == "New_text"
-
-
-def test_update_task_passes_clear_fields_as_clear(tools, fake_service):
-    _run(tools["update_task"].fn("Personal", "task-uid", clear_fields=["due_date", "location"]))
-    args, _ = fake_service.update_task.call_args
-    _, _, fields = args
-    assert fields.clear == ("due_date", "location")
-
-
-def test_update_task_without_clear_fields_has_empty_clear(tools, fake_service):
-    _run(tools["update_task"].fn("Personal", "task-uid", title="New_text"))
-    args, _ = fake_service.update_task.call_args
-    _, _, fields = args
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [("recurrence", "FREQ=DAILY"), ("status", "open"), ("title", "New_text")],
+)
+def test_update_tasks_passes_a_value_through(tools, fake_service, name, value):
+    """`status="open"` is the reopen path: it has to survive the tool layer."""
+    _run(tools["update_tasks"].fn("Personal", ["task-uid"], **{name: value}))
+    fields = _updated_task_fields(fake_service)
+    assert getattr(fields, name) == value
     assert fields.clear == ()
 
 
-def test_complete_task_delegates(tools, fake_service):
-    result = _run(tools["complete_task"].fn("Personal", "task-uid"))
-    assert result == {"uid": "task-uid"}
-    fake_service.complete_task.assert_called_once_with("Personal", "task-uid")
+@pytest.mark.parametrize(
+    "clear_fields", [["recurrence"], ["due_date", "location"], ["parent_task"]]
+)
+def test_update_tasks_passes_clear_fields_as_clear(tools, fake_service, clear_fields):
+    _run(tools["update_tasks"].fn("Personal", ["task-uid"], clear_fields=clear_fields))
+    assert _updated_task_fields(fake_service).clear == tuple(clear_fields)
 
 
-def test_delete_task_delegates(tools, fake_service):
-    result = _run(tools["delete_task"].fn("Personal", "task-uid"))
-    assert result == {"uid": "task-uid"}
-    fake_service.delete_task.assert_called_once_with("Personal", "task-uid")
-
-
-def test_move_task_delegates(tools, fake_service):
-    fake_service.move_task.return_value = {
-        "uid": "task-uid",
-        "from": "Private",
-        "to": "Work",
-        "method": "MOVE",
-        "orphaned_subtask_links": [],
-    }
-    result = _run(
-        tools["move_task"].fn(list_name="Private", task_uid="task-uid", target_list="Work")
+def test_update_tasks_empty_inputs_change_nothing(tools, fake_service):
+    _call_tool(
+        tools["update_tasks"],
+        list_name="Personal",
+        task_uids=["task-uid"],
+        title="",
+        due_date="",
+        notes="",
+        tags=[],
+        add_tags=[],
+        reminders=[],
+        exception_dates=[],
+        parent_task="",
+        clear_fields=[],
     )
-    assert result == {
-        "uid": "task-uid",
-        "from": "Private",
-        "to": "Work",
-        "method": "MOVE",
-        "orphaned_subtask_links": [],
-    }
-    fake_service.move_task.assert_called_once_with("Private", "task-uid", "Work", None, ())
+    assert _updated_task_fields(fake_service) == mapping.TaskFields()
 
 
-def test_move_task_passes_orphan_warning_through(tools, fake_service):
-    """The warning is the point of the call for a caller fixing a hierarchy -
-    it has to survive the tool layer unflattened."""
-    orphans = [
-        {
-            "uid": "child1",
-            "title": "First step",
-            "list": "Private",
-            "fehlende_parent_uid": "task-uid",
-        }
-    ]
-    fake_service.move_task.return_value = {
-        "uid": "task-uid",
-        "from": "Private",
-        "to": "Work",
-        "method": "copied",
-        "orphaned_subtask_links": orphans,
-    }
-    result = _run(
-        tools["move_task"].fn(list_name="Private", task_uid="task-uid", target_list="Work")
-    )
-    assert result["orphaned_subtask_links"] == orphans
-
-
-def test_move_task_passes_new_parent_through(tools, fake_service):
-    fake_service.move_task.return_value = {
-        "uid": "task-uid",
-        "from": "Private",
-        "to": "Work",
-        "method": "MOVE",
-        "hierarchy": "set",
-        "orphaned_subtask_links": [],
-    }
-    result = _run(
-        tools["move_task"].fn(
-            list_name="Private",
-            task_uid="task-uid",
-            target_list="Work",
-            parent_task="parent-uid",
-        )
-    )
-    assert result["hierarchy"] == "set"
-    fake_service.move_task.assert_called_once_with("Private", "task-uid", "Work", "parent-uid", ())
-
-
-def test_move_task_passes_clear_fields_through_as_tuple(tools, fake_service):
-    fake_service.move_task.return_value = {
-        "uid": "task-uid",
-        "from": "Private",
-        "to": "Work",
-        "method": "MOVE",
-        "hierarchy": "cleared",
-        "orphaned_subtask_links": [],
-    }
-    _run(
-        tools["move_task"].fn(
-            list_name="Private",
-            task_uid="task-uid",
-            target_list="Work",
-            clear_fields=["parent_task"],
-        )
-    )
-    fake_service.move_task.assert_called_once_with(
-        "Private", "task-uid", "Work", None, ("parent_task",)
-    )
+def test_update_tasks_keeps_zero_progress(tools, fake_service):
+    _run(tools["update_tasks"].fn("Personal", ["task-uid"], progress_percent=0))
+    assert _updated_task_fields(fake_service).progress_percent == 0
 
 
 def test_update_tasks_delegates(tools, fake_service):
-    expected_res = {
-        "list_name": "Personal",
-        "succeeded": 2,
-        "failed": 0,
-        "results": [{"uid": "t1", "status": "ok"}, {"uid": "t2", "status": "ok"}],
-    }
-    fake_service.update_tasks.return_value = expected_res
-    res = _run(
+    expected = {"tasks": [{"uid": "t1"}, {"uid": "t2"}]}
+    fake_service.update_tasks.return_value = expected
+    result = _run(
         tools["update_tasks"].fn(
             list_name="Personal",
             task_uids=["t1", "t2"],
@@ -726,7 +695,7 @@ def test_update_tasks_delegates(tools, fake_service):
             clear_fields=["notes"],
         )
     )
-    assert res == expected_res
+    assert result == expected
     (list_name, uids, fields), _ = fake_service.update_tasks.call_args
     assert list_name == "Personal"
     assert uids == ["t1", "t2"]
@@ -734,116 +703,342 @@ def test_update_tasks_delegates(tools, fake_service):
     assert fields.clear == ("notes",)
 
 
-def test_delete_tasks_delegates(tools, fake_service):
-    expected_res = {
-        "list_name": "Personal",
-        "succeeded": 2,
-        "failed": 0,
-        "results": [{"uid": "t1", "status": "ok"}, {"uid": "t2", "status": "ok"}],
-    }
-    fake_service.delete_tasks.return_value = expected_res
-    res = _run(tools["delete_tasks"].fn(list_name="Personal", task_uids=["t1", "t2"]))
-    assert res == expected_res
-    fake_service.delete_tasks.assert_called_once_with("Personal", ["t1", "t2"])
+def test_complete_tasks_delegates(tools, fake_service):
+    fake_service.complete_tasks.return_value = {"tasks": [{"uid": "task-uid"}]}
+    result = _run(tools["complete_tasks"].fn("Personal", ["task-uid"]))
+    assert result == {"tasks": [{"uid": "task-uid"}]}
+    fake_service.complete_tasks.assert_called_once_with("Personal", ["task-uid"])
+
+
+@pytest.mark.parametrize("with_subtasks", [False, True])
+def test_delete_tasks_delegates(tools, fake_service, with_subtasks):
+    expected = {"tasks": [{"uid": "t1"}, {"uid": "t2"}]}
+    fake_service.delete_tasks.return_value = expected
+    result = _run(
+        tools["delete_tasks"].fn(
+            list_name="Personal", task_uids=["t1", "t2"], with_subtasks=with_subtasks
+        )
+    )
+    assert result == expected
+    fake_service.delete_tasks.assert_called_once_with("Personal", ["t1", "t2"], with_subtasks)
 
 
 def test_move_tasks_delegates(tools, fake_service):
-    expected_res = {
-        "list_name": "MCP-World",
-        "succeeded": 1,
-        "failed": 1,
-        "results": [
-            {
-                "uid": "t1",
-                "status": "ok",
-                "from": "MCP-World",
-                "to": "Archiv",
-                "method": "already_there",
-            },
-            {"uid": "t2", "status": "error", "error": "Task 't2' was not found."},
-        ],
+    expected = {
+        "tasks": [{"uid": "t1", "list": "Archiv"}],
+        "failed": [{"uid": "t2", "error": "Task 't2' was not found."}],
     }
-    fake_service.move_tasks.return_value = expected_res
-    res = _run(
+    fake_service.move_tasks.return_value = expected
+    result = _run(
         tools["move_tasks"].fn(list_name="MCP-World", task_uids=["t1", "t2"], target_list="Archiv")
     )
-    assert res == expected_res
-    fake_service.move_tasks.assert_called_once_with("MCP-World", ["t1", "t2"], "Archiv")
-
-
-def test_move_event_delegates(tools, fake_service):
-    fake_service.move_event.return_value = {
-        "uid": "event-uid",
-        "from": "Private",
-        "to": "Work",
-        "method": "copied",
-    }
-    result = _run(
-        tools["move_event"].fn(
-            calendar_name="Private", event_uid="event-uid", target_calendar="Work"
-        )
+    assert result == expected
+    fake_service.move_tasks.assert_called_once_with(
+        "MCP-World", ["t1", "t2"], "Archiv", parent_task=None, with_subtasks=False
     )
-    assert result == {
-        "uid": "event-uid",
-        "from": "Private",
-        "to": "Work",
-        "method": "copied",
-    }
-    fake_service.move_event.assert_called_once_with("Private", "event-uid", "Work", None, ())
 
 
-def test_move_event_passes_linked_task_through(tools, fake_service):
-    fake_service.move_event.return_value = {
-        "uid": "event-uid",
-        "from": "Private",
-        "to": "Work",
-        "method": "MOVE",
-        "hierarchy": "set",
-    }
-    result = _run(
-        tools["move_event"].fn(
-            calendar_name="Private",
-            event_uid="event-uid",
-            target_calendar="Work",
-            linked_task="task-uid",
-        )
-    )
-    assert result["hierarchy"] == "set"
-    fake_service.move_event.assert_called_once_with("Private", "event-uid", "Work", "task-uid", ())
-
-
-def test_move_event_passes_clear_fields_through_as_tuple(tools, fake_service):
-    fake_service.move_event.return_value = {
-        "uid": "event-uid",
-        "from": "Private",
-        "to": "Work",
-        "method": "MOVE",
-        "hierarchy": "cleared",
-    }
+@pytest.mark.parametrize(("given", "passed"), [("parent-uid", "parent-uid"), ("", None)])
+def test_move_tasks_passes_new_parent_through(tools, fake_service, given, passed):
     _run(
-        tools["move_event"].fn(
-            calendar_name="Private",
-            event_uid="event-uid",
-            target_calendar="Work",
-            clear_fields=["linked_task"],
+        tools["move_tasks"].fn(
+            list_name="Private",
+            task_uids=["task-uid"],
+            target_list="Work",
+            parent_task=given,
+            with_subtasks=True,
         )
     )
-    fake_service.move_event.assert_called_once_with(
-        "Private", "event-uid", "Work", None, ("linked_task",)
+    fake_service.move_tasks.assert_called_once_with(
+        "Private", ["task-uid"], "Work", parent_task=passed, with_subtasks=True
     )
+
+
+def test_a_batch_in_which_everything_failed_becomes_a_tool_error(tools, fake_service):
+    fake_service.update_tasks.side_effect = InvalidTaskDataError("All 2 failed. Bad date.")
+    with pytest.raises(ToolError, match="All 2 failed"):
+        _run(tools["update_tasks"].fn("Personal", ["a", "b"], title="x"))
+
+
+# --- One answer format for every change ---
+
+#: One call of every tool that changes tasks, events or notes:
+#: (rows key, key naming a failed entry, service method, arguments).
+_CHANGING_TOOLS: dict[str, tuple[str, str, str, dict[str, Any]]] = {
+    "create_tasks": ("tasks", "title", "create_tasks", {"list_name": "L", "tasks": {"title": "a"}}),
+    "update_tasks": (
+        "tasks",
+        "uid",
+        "update_tasks",
+        {"list_name": "L", "task_uids": ["a"], "title": "b"},
+    ),
+    "complete_tasks": ("tasks", "uid", "complete_tasks", {"list_name": "L", "task_uids": ["a"]}),
+    "move_tasks": (
+        "tasks",
+        "uid",
+        "move_tasks",
+        {"list_name": "L", "task_uids": ["a"], "target_list": "M"},
+    ),
+    "delete_tasks": ("tasks", "uid", "delete_tasks", {"list_name": "L", "task_uids": ["a"]}),
+    "create_events": (
+        "events",
+        "title",
+        "create_events",
+        {"calendar_name": "C", "events": {"title": "a", "start": "2027-01-04"}},
+    ),
+    "update_events": (
+        "events",
+        "uid",
+        "update_events",
+        {"calendar_name": "C", "event_uids": ["a"], "title": "b"},
+    ),
+    "move_events": (
+        "events",
+        "uid",
+        "move_events",
+        {"calendar_name": "C", "event_uids": ["a"], "target_calendar": "D"},
+    ),
+    "delete_events": (
+        "events",
+        "uid",
+        "delete_events",
+        {"calendar_name": "C", "event_uids": ["a"]},
+    ),
+    "respond_to_event": (
+        "events",
+        "uid",
+        "respond_to_event",
+        {"calendar_name": "C", "event_uid": "a", "response": "accepted"},
+    ),
+    "link_task_to_event": (
+        "events",
+        "uid",
+        "link_task_to_event",
+        {"list_name": "L", "task_uid": "t", "calendar_name": "C", "event_uid": "a"},
+    ),
+    "create_notes": ("notes", "title", "create_notes", {"notes": {"title": "a"}}),
+    "update_notes": ("notes", "id", "update_notes", {"note_ids": [1], "title": "b"}),
+    "append_to_note": ("notes", "id", "append_note", {"note_id": 1, "text": "a"}),
+    "replace_in_note": (
+        "notes",
+        "id",
+        "replace_in_note",
+        {"note_id": 1, "old_text": "a", "new_text": "b"},
+    ),
+    "update_note_section": (
+        "notes",
+        "id",
+        "replace_note_section",
+        {"note_id": 1, "section": "## A", "content": ""},
+    ),
+    "delete_notes": ("notes", "id", "delete_notes", {"note_ids": [1]}),
+}
+
+#: Writing tools that change something other than tasks, events and notes.
+_OTHER_WRITING_TOOLS = {
+    "create_task_list",
+    "rename_task_list",
+    "delete_task_list",
+    "create_calendar",
+    "update_calendar",
+    "delete_calendar",
+    "share_calendar",
+    "unshare_calendar",
+    "restore_from_trash",
+    "import_ics",
+}
+
+
+def test_every_writing_tool_is_covered_by_the_answer_format_test():
+    assert set(_CHANGING_TOOLS) | _OTHER_WRITING_TOOLS == WRITING_TOOLS
+
+
+@pytest.mark.parametrize("tool_name", sorted(_CHANGING_TOOLS))
+def test_changing_tools_answer_in_one_format(tools, fake_service, fake_notes_service, tool_name):
+    rows_key, id_key, method, arguments = _CHANGING_TOOLS[tool_name]
+    service = fake_notes_service if rows_key == "notes" else fake_service
+    row: dict[str, Any] = {"uid": "a", "title": "A", "location": None, "tags": []}
+    short = {"uid": "a", "title": "A"}
+    failed = [{id_key: "b", "error": "b was not found."}]
+
+    getattr(service, method).return_value = {rows_key: [row]}
+    assert _call_tool(tools[tool_name], **arguments) == {rows_key: [short]}
+
+    getattr(service, method).return_value = {rows_key: [row], "failed": failed}
+    assert _call_tool(tools[tool_name], **arguments) == {rows_key: [short], "failed": failed}
+
+    assert f'{{"{rows_key}"' in tools[tool_name].description
+
+
+# --- Lists sent as text or as a single value ---
+
+#: (tool, input) -> (the other arguments it needs, one value of the list).
+_LIST_INPUTS: dict[tuple[str, str], tuple[dict[str, Any], Any]] = {
+    ("list_tasks", "list_names"): ({}, "Personal"),
+    ("list_tasks", "missing"): ({}, "tags"),
+    ("list_tasks", "fields"): ({}, "uid"),
+    ("list_events", "calendar_names"): ({}, "Events"),
+    ("list_events", "missing"): ({}, "tags"),
+    ("list_events", "fields"): ({}, "uid"),
+    ("get_agenda", "calendar_names"): ({"date": "2027-01-04"}, "Events"),
+    ("get_agenda", "list_names"): ({"date": "2027-01-04"}, "Personal"),
+    ("list_tags", "calendar_names"): ({}, "Events"),
+    ("list_tags", "list_names"): ({}, "Personal"),
+    ("create_tasks", "tasks"): ({"list_name": "L"}, {"title": "a"}),
+    ("create_events", "events"): (
+        {"calendar_name": "C"},
+        {"title": "a", "start": "2027-01-04"},
+    ),
+    ("create_notes", "notes"): ({}, {"title": "a"}),
+    ("complete_tasks", "task_uids"): ({"list_name": "L"}, "a"),
+    ("delete_tasks", "task_uids"): ({"list_name": "L"}, "a"),
+    ("move_tasks", "task_uids"): ({"list_name": "L", "target_list": "M"}, "a"),
+    ("update_tasks", "task_uids"): ({"list_name": "L", "title": "b"}, "a"),
+    **{
+        ("update_tasks", name): ({"list_name": "L", "task_uids": ["a"]}, value)
+        for name, value in [
+            ("tags", "work"),
+            ("add_tags", "work"),
+            ("remove_tags", "work"),
+            ("reminders", "-P1D"),
+            ("exception_dates", "2027-01-04"),
+            ("add_exception_dates", "2027-01-04"),
+            ("remove_exception_dates", "2027-01-04"),
+            ("clear_fields", "notes"),
+        ]
+    },
+    ("delete_events", "event_uids"): ({"calendar_name": "C"}, "a"),
+    ("move_events", "event_uids"): ({"calendar_name": "C", "target_calendar": "D"}, "a"),
+    ("update_events", "event_uids"): ({"calendar_name": "C", "title": "b"}, "a"),
+    **{
+        ("update_events", name): ({"calendar_name": "C", "event_uids": ["a"]}, value)
+        for name, value in [
+            ("tags", "work"),
+            ("add_tags", "work"),
+            ("remove_tags", "work"),
+            ("reminders", "-P1D"),
+            ("exception_dates", "2027-01-04"),
+            ("add_exception_dates", "2027-01-04"),
+            ("remove_exception_dates", "2027-01-04"),
+            ("attendees", {"email": "a@example.com"}),
+            ("clear_fields", "location"),
+        ]
+    },
+    ("update_notes", "note_ids"): ({"title": "b"}, 7),
+    ("update_notes", "clear_fields"): ({"note_ids": [7]}, "category"),
+    ("delete_notes", "note_ids"): ({}, 7),
+    ("restore_from_trash", "ids"): ({}, "42.ics"),
+}
+
+
+def _takes_a_list(schema) -> bool:
+    return schema.get("type") == "array" or any(
+        option.get("type") == "array" for option in schema.get("anyOf", [])
+    )
+
+
+def test_every_list_input_is_covered(tools):
+    assert set(_LIST_INPUTS) == {
+        (name, param)
+        for name, tool in tools.items()
+        for param, schema in tool.parameters.get("properties", {}).items()
+        if _takes_a_list(schema)
+    }
+
+
+@pytest.mark.parametrize(("tool_name", "param"), sorted(_LIST_INPUTS))
+def test_list_inputs_accept_json_text_and_a_single_value(
+    tools, fake_service, fake_notes_service, tool_name, param
+):
+    others, value = _LIST_INPUTS[tool_name, param]
+    fake_service.list_tasks.return_value = []
+    fake_service.list_events.return_value = []
+    fake_service.get_agenda.return_value = {"date": "2027-01-04", "events": [], "tasks": []}
+    fake_service.list_tags.return_value = []
+    fake_service.restore_from_trash.return_value = {"items": []}
+
+    def calls(sent):
+        fake_service.reset_mock()
+        fake_notes_service.reset_mock()
+        _run(tools[tool_name].run({**others, param: sent}))
+        return fake_service.mock_calls + fake_notes_service.mock_calls
+
+    expected = calls([value])
+    assert expected
+    assert calls(json.dumps([value])) == expected
+    assert calls(value) == expected
+    if isinstance(value, dict):
+        assert calls(json.dumps(value)) == expected
+
+
+@pytest.mark.parametrize("sent", ["", " ", [""], '[""]'])
+@pytest.mark.parametrize(
+    "param", ["tags", "add_tags", "reminders", "exception_dates", "clear_fields"]
+)
+@pytest.mark.parametrize("tool_name", ["update_tasks", "update_events"])
+def test_an_empty_text_for_a_list_changes_nothing(tools, fake_service, tool_name, param, sent):
+    """It used to arrive as one empty entry, and `tags=""` replaced every tag with it."""
+    place = {
+        "update_tasks": {"list_name": "L", "task_uids": ["u"]},
+        "update_events": {"calendar_name": "C", "event_uids": ["u"]},
+    }[tool_name]
+
+    _call_tool(tools[tool_name], **place, title="t", **{param: sent})
+
+    call = getattr(fake_service, tool_name).call_args
+    _call_tool(tools[tool_name], **place, title="t")
+    assert call == getattr(fake_service, tool_name).call_args
+
+
+@pytest.mark.parametrize("sent", ["work", '["work"]'])
+def test_tags_of_a_new_task_or_event_accept_text(tools, fake_service, sent):
+    _call_tool(tools["create_tasks"], list_name="L", tasks=[{"title": "a", "tags": sent}])
+    _call_tool(
+        tools["create_events"],
+        calendar_name="C",
+        events=[
+            {
+                "title": "a",
+                "start": "2027-01-04",
+                "tags": sent,
+                "attendees": {"email": "a@example.com"},
+            }
+        ],
+    )
+    (_, (task,)), _ = fake_service.create_tasks.call_args
+    (_, (event,)), _ = fake_service.create_events.call_args
+    assert task.tags == ["work"]
+    assert event.tags == ["work"]
+    assert [a["email"] for a in event.attendees] == ["a@example.com"]
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "arguments"),
+    [
+        ("create_tasks", {"list_name": "L", "tasks": [{"title": "a", "due": "2027-01-04"}]}),
+        (
+            "create_events",
+            {
+                "calendar_name": "C",
+                "events": [{"title": "a", "start": "2027-01-04", "due": "2027-01-04"}],
+            },
+        ),
+    ],
+)
+def test_a_misspelled_key_in_a_new_item_is_an_error(tools, fake_service, tool_name, arguments):
+    with pytest.raises(ValidationError, match="due"):
+        _run(tools[tool_name].run(arguments))
+    fake_service.create_tasks.assert_not_called()
+    fake_service.create_events.assert_not_called()
 
 
 # --- Calendar/event tools ---
 
 
-def test_create_event_schema(tools):
-    schema = tools["create_event"].parameters
-    assert set(schema["required"]) == {"calendar_name", "title", "start"}
-    assert "recurrence" in schema["properties"]
-    assert "exception_dates" in schema["properties"]
-    assert "reminders" in schema["properties"]
-    assert "linked_task" in schema["properties"]
-    assert "attendees" in schema["properties"]
+def test_create_events_schema(tools):
+    item = _item_schema(tools["create_events"], "events")
+    assert set(item["required"]) == {"title", "start"}
+    assert {"recurrence", "reminders", "linked_task", "attendees"} <= set(item["properties"])
 
 
 def test_respond_to_event_schema(tools):
@@ -858,10 +1053,10 @@ def test_get_free_busy_schema(tools):
     assert "user" in schema["properties"]
 
 
-def test_update_event_has_clear_fields_parameter(tools):
-    schema = tools["update_event"].parameters
+def test_update_events_has_clear_fields_parameter(tools):
+    schema = tools["update_events"].parameters
     assert "clear_fields" in schema["properties"]
-    assert set(schema["required"]) == {"calendar_name", "event_uid"}
+    assert set(schema["required"]) == {"calendar_name", "event_uids"}
 
 
 def test_list_events_schema(tools):
@@ -873,13 +1068,9 @@ def test_list_events_schema(tools):
         "search_text",
         "tag",
         "limit",
-        "expand_recurrences",
-        "without_reminder",
-        "without_visibility",
-        "without_tags",
-        "uid_regex",
+        "linked_task",
+        "missing",
         "fields",
-        "compact",
     }
     assert schema.get("required", []) == []
 
@@ -894,7 +1085,6 @@ def test_list_events_delegates_with_filters(tools, fake_service):
             search_text="Dentist",
             tag="Private",
             limit=10,
-            expand_recurrences=True,
         )
     )
     fake_service.list_events.assert_called_once_with(
@@ -905,10 +1095,8 @@ def test_list_events_delegates_with_filters(tools, fake_service):
         tag="Private",
         limit=10,
         expand=True,
-        without_reminder=False,
-        without_visibility=False,
-        without_tags=False,
-        uid_regex=None,
+        missing=None,
+        linked_task=None,
     )
 
 
@@ -916,11 +1104,7 @@ def test_list_events_passes_cleanup_filters_through(tools, fake_service):
     fake_service.list_events.return_value = []
     _run(
         tools["list_events"].fn(
-            calendar_names=["Events"],
-            without_reminder=True,
-            without_visibility=True,
-            without_tags=True,
-            uid_regex="^[A-F0-9-]+$",
+            calendar_names=["Events"], missing=["reminders", "visibility", "tags"]
         )
     )
     fake_service.list_events.assert_called_once_with(
@@ -931,216 +1115,193 @@ def test_list_events_passes_cleanup_filters_through(tools, fake_service):
         tag=None,
         limit=None,
         expand=False,
-        without_reminder=True,
-        without_visibility=True,
-        without_tags=True,
-        uid_regex="^[A-F0-9-]+$",
+        missing=["reminders", "visibility", "tags"],
+        linked_task=None,
     )
 
 
-def test_create_event_builds_event_fields(tools, fake_service):
-    fake_service.create_event.return_value = "new-uid"
-    expected_event = {"uid": "new-uid", "title": "Meeting", "start": "2026-07-20T14:00:00"}
-    fake_service.get_event.return_value = expected_event
-    result = _run(
-        tools["create_event"].fn(
-            calendar_name="Events",
-            title="Meeting",
-            start="2026-07-20T14:00:00",
-            end="2026-07-20T15:00:00",
-            status="confirmed",
-        )
+@pytest.mark.parametrize("calendar_names", [None, ["Events"]])
+def test_list_events_by_linked_task(tools, fake_service, calendar_names):
+    fake_service.list_events.return_value = [{"uid": "event-1", "calendar": "Events"}]
+    result = _run(tools["list_events"].fn(linked_task="task-1", calendar_names=calendar_names))
+    assert result == [{"uid": "event-1", "calendar": "Events"}]
+    _, kwargs = fake_service.list_events.call_args
+    assert kwargs["linked_task"] == "task-1"
+    assert kwargs["calendar_names"] == calendar_names
+    assert kwargs["start"] is None and kwargs["end"] is None
+
+
+def test_create_events_builds_event_fields(tools, fake_service):
+    row = {"uid": "new-uid", "title": "Meeting", "start": "2026-07-20T14:00:00+02:00"}
+    fake_service.create_events.return_value = {"events": [row]}
+    result = _call_tool(
+        tools["create_events"],
+        calendar_name="Events",
+        events=[
+            {
+                "title": "Meeting",
+                "start": "2026-07-20T14:00:00",
+                "end": "2026-07-20T15:00:00",
+                "status": "confirmed",
+            }
+        ],
     )
-    assert result == expected_event
-    (cal_name, fields), _ = fake_service.create_event.call_args
+    assert result == {"events": [row]}
+    cal_name, (fields,) = fake_service.create_events.call_args[0]
     assert cal_name == "Events"
     assert fields.title == "Meeting"
     assert fields.status == "confirmed"
     assert fields.clear == ()
-    fake_service.get_event.assert_called_once_with("Events", "new-uid")
 
 
 def test_list_calendars_delegates(tools, fake_service):
-    fake_service.list_calendars.return_value = [
-        {"name": "Events", "url": "events", "color": "#FF0000", "components": ["VEVENT"]}
-    ]
-    result = _run(tools["list_calendars"].fn())
-    assert result == [
-        {"name": "Events", "url": "events", "color": "#FF0000", "components": ["VEVENT"]}
-    ]
+    calendars = [{"name": "Events", "color": "#FF0000", "read_only": False}]
+    fake_service.list_calendars.return_value = calendars
+    assert _run(tools["list_calendars"].fn()) == calendars
     fake_service.list_calendars.assert_called_once_with()
 
 
 def test_create_calendar_delegates(tools, fake_service):
-    fake_service.create_calendar.return_value = {"name": "Work", "url": "work", "color": "#00FF00"}
-    result = _run(tools["create_calendar"].fn(display_name="Work", color="#00FF00"))
-    assert result == {"name": "Work", "url": "work", "color": "#00FF00"}
+    fake_service.create_calendar.return_value = {"name": "Work", "color": "#00FF00"}
+    result = _run(tools["create_calendar"].fn(name="Work", color="#00FF00"))
+    assert result == {"name": "Work", "color": "#00FF00"}
     fake_service.create_calendar.assert_called_once_with("Work", "#00FF00")
 
 
-def test_update_calendar_delegates(tools, fake_service):
-    fake_service.update_calendar.return_value = {"name": "Job", "url": "work", "color": None}
-    result = _run(tools["update_calendar"].fn(calendar_name="Work", new_display_name="Job"))
-    assert result == {"name": "Job", "url": "work", "color": None}
-    fake_service.update_calendar.assert_called_once_with("Work", "Job", None)
+@pytest.mark.parametrize(
+    ("arguments", "passed"),
+    [
+        ({"new_name": "Job"}, ("Work", "Job", None)),
+        ({"new_name": "", "color": "#00FF00"}, ("Work", None, "#00FF00")),
+    ],
+)
+def test_update_calendar_delegates(tools, fake_service, arguments, passed):
+    fake_service.update_calendar.return_value = {"name": "Job"}
+    result = _run(tools["update_calendar"].fn(calendar_name="Work", **arguments))
+    assert result == {"name": "Job"}
+    fake_service.update_calendar.assert_called_once_with(*passed)
 
 
-def test_delete_calendar_delegates(tools, fake_service):
-    result = _run(tools["delete_calendar"].fn(calendar_name="Work"))
-    assert result == {"calendar_name": "Work"}
-    fake_service.delete_calendar.assert_called_once_with("Work")
+@pytest.mark.parametrize("with_events", [False, True])
+def test_delete_calendar_delegates(tools, fake_service, with_events):
+    fake_service.delete_calendar.return_value = {"name": "Work", "events": 0}
+    result = _run(tools["delete_calendar"].fn(calendar_name="Work", with_events=with_events))
+    assert result == {"name": "Work", "events": 0}
+    fake_service.delete_calendar.assert_called_once_with("Work", with_events)
 
 
 def test_calendar_conflict_becomes_clean_tool_error(tools, fake_service):
     fake_service.create_calendar.side_effect = CalendarAlreadyExistsError("Calendar 'Work' exists.")
     with pytest.raises(ToolError, match="Work"):
-        _run(tools["create_calendar"].fn(display_name="Work"))
+        _run(tools["create_calendar"].fn(name="Work"))
 
 
-def test_delete_event_delegates(tools, fake_service):
-    result = _run(tools["delete_event"].fn(calendar_name="Events", event_uid="event-1"))
-    assert result == {"uid": "event-1"}
-    fake_service.delete_event.assert_called_once_with("Events", "event-1")
+def test_delete_events_delegates(tools, fake_service):
+    expected = {"events": [{"uid": "u1"}, {"uid": "u2"}]}
+    fake_service.delete_events.return_value = expected
+    result = _run(tools["delete_events"].fn(calendar_name="Events", event_uids=["u1", "u2"]))
+    assert result == expected
+    fake_service.delete_events.assert_called_once_with("Events", ["u1", "u2"])
 
 
-# --- Birthdays (create_birthday) ---
-
-
-def test_create_birthday_schema(tools):
-    schema = tools["create_birthday"].parameters
-    assert set(schema["properties"]) == {"name", "date", "year", "calendar"}
-    assert schema["required"] == ["name", "date"]
-    # No literal default any more: which calendar an unnamed birthday goes to
-    # depends on what the account already has, so it is resolved per call.
-    assert schema["properties"]["calendar"]["default"] is None
-
-
-def test_create_birthday_builds_the_convention_and_returns_the_event(tools, fake_service):
-    fake_service.create_event.return_value = "new-uid"
-    expected_event = {"uid": "new-uid", "title": "🎂 Dad (1975)"}
-    fake_service.get_event.return_value = expected_event
-
-    fake_service.list_calendars.return_value = [{"name": "Birthdays"}]
-
-    result = _run(tools["create_birthday"].fn(name="Dad", date="07-04", year=1975))
-
-    assert result == expected_event
-    (cal_name, fields), _ = fake_service.create_event.call_args
-    assert cal_name == "Birthdays"
-    assert fields.title == "🎂 Dad (1975)"
-    assert (fields.start, fields.end) == ("1975-07-04", "1975-07-04")
-    assert fields.recurrence == "FREQ=YEARLY"
-    assert fields.tags == ["Birthday"]
-    assert fields.visibility == "private"
-    assert fields.reminders == ["-PT0M", "-P1D"]
-    fake_service.get_event.assert_called_once_with("Birthdays", "new-uid")
-
-
-def test_create_birthday_writes_to_the_given_calendar(tools, fake_service):
-    fake_service.create_event.return_value = "new-uid"
-
-    _run(tools["create_birthday"].fn(name="Dad", date="07-04", calendar="Family"))
-
-    (cal_name, fields), _ = fake_service.create_event.call_args
-    assert cal_name == "Family"
-    # An explicitly named calendar is used as given, without asking the server
-    # which birthday calendars exist, and keeps the English tag.
-    fake_service.list_calendars.assert_not_called()
-    assert fields.tags == ["Birthday"]
-
-
-def test_create_birthday_uses_the_legacy_calendar_when_it_is_the_only_one(tools, fake_service):
-    fake_service.create_event.return_value = "new-uid"
-    legacy = event_mapping.LEGACY_BIRTHDAY_CALENDAR
-    fake_service.list_calendars.return_value = [{"name": legacy}, {"name": "Work"}]
-
-    _run(tools["create_birthday"].fn(name="Dad", date="07-04", year=1975))
-
-    (cal_name, fields), _ = fake_service.create_event.call_args
-    assert cal_name == legacy
-    # The tag follows the calendar, so one tag still covers all of its entries.
-    assert fields.tags == [event_mapping.birthday_tag_for(legacy)]
-    fake_service.get_event.assert_called_once_with(legacy, "new-uid")
-
-
-def test_create_birthday_prefers_the_english_calendar_when_both_exist(tools, fake_service):
-    fake_service.create_event.return_value = "new-uid"
-    fake_service.list_calendars.return_value = [
-        {"name": event_mapping.LEGACY_BIRTHDAY_CALENDAR},
-        {"name": event_mapping.BIRTHDAY_CALENDAR},
-    ]
-
-    _run(tools["create_birthday"].fn(name="Dad", date="07-04", year=1975))
-
-    (cal_name, fields), _ = fake_service.create_event.call_args
-    assert cal_name == event_mapping.BIRTHDAY_CALENDAR
-    assert fields.tags == [event_mapping.BIRTHDAY_TAG]
-
-
-def test_create_birthday_named_legacy_calendar_still_gets_the_legacy_tag(tools, fake_service):
-    fake_service.create_event.return_value = "new-uid"
-
-    legacy = event_mapping.LEGACY_BIRTHDAY_CALENDAR
-    _run(tools["create_birthday"].fn(name="Dad", date="07-04", calendar=legacy))
-
-    (cal_name, fields), _ = fake_service.create_event.call_args
-    assert cal_name == legacy
-    assert fields.tags == [event_mapping.birthday_tag_for(legacy)]
-
-
-def test_create_birthday_creates_the_english_calendar_on_a_fresh_account(tools, fake_service):
-    fake_service.create_event.return_value = "new-uid"
-    fake_service.list_calendars.return_value = [{"name": "Work"}]
-
-    _run(tools["create_birthday"].fn(name="Dad", date="07-04", year=1975))
-
-    (cal_name, fields), _ = fake_service.create_event.call_args
-    assert cal_name == event_mapping.BIRTHDAY_CALENDAR
-    assert fields.tags == [event_mapping.BIRTHDAY_TAG]
-
-
-def test_create_birthday_invalid_date_becomes_clean_tool_error(tools, fake_service):
-    with pytest.raises(ToolError, match="Could not parse date"):
-        _run(tools["create_birthday"].fn(name="Dad", date="4.7."))
-    fake_service.create_event.assert_not_called()
-
-
-def test_update_event_passes_clear_fields(tools, fake_service):
-    expected_event = {"uid": "event-1", "title": "Meeting", "location": None}
-    fake_service.get_event.return_value = expected_event
+def test_move_events_delegates(tools, fake_service):
+    expected = {"events": [{"uid": "event-uid", "calendar": "Work"}]}
+    fake_service.move_events.return_value = expected
     result = _run(
-        tools["update_event"].fn(
-            calendar_name="Events",
-            event_uid="event-1",
-            clear_fields=["end", "location"],
+        tools["move_events"].fn(
+            calendar_name="Private", event_uids=["event-uid"], target_calendar="Work"
         )
     )
-    assert result == expected_event
-    (_, _, fields), _ = fake_service.update_event.call_args
-    assert fields.clear == ("end", "location")
-    fake_service.get_event.assert_called_once_with("Events", "event-1")
+    assert result == expected
+    fake_service.move_events.assert_called_once_with("Private", ["event-uid"], "Work")
+
+
+def _updated_event_fields(fake_service):
+    calendar_name, event_uids, fields = fake_service.update_events.call_args[0]
+    assert (calendar_name, event_uids) == ("Events", ["event-1"])
+    return fields
+
+
+@pytest.mark.parametrize("clear_fields", [["end", "location"], ["linked_task"], ["attendees"]])
+def test_update_events_passes_clear_fields(tools, fake_service, clear_fields):
+    _run(tools["update_events"].fn("Events", ["event-1"], clear_fields=clear_fields))
+    assert _updated_event_fields(fake_service).clear == tuple(clear_fields)
+
+
+def test_update_events_empty_inputs_change_nothing(tools, fake_service):
+    _call_tool(
+        tools["update_events"],
+        calendar_name="Events",
+        event_uids=["event-1"],
+        title="",
+        start="",
+        description="",
+        tags=[],
+        remove_tags=[],
+        reminders=[],
+        add_exception_dates=[],
+        status="",
+        attendees=[],
+        clear_fields=[],
+    )
+    assert _updated_event_fields(fake_service) == event_mapping.EventFields()
+
+
+def test_update_events_delegates(tools, fake_service):
+    expected = {"events": [{"uid": "u1"}, {"uid": "u2"}]}
+    fake_service.update_events.return_value = expected
+    result = _run(
+        tools["update_events"].fn(
+            calendar_name="Events",
+            event_uids=["u1", "u2"],
+            location="Office",
+            clear_fields=["description"],
+        )
+    )
+    assert result == expected
+    (cal_name, uids, fields), _ = fake_service.update_events.call_args
+    assert cal_name == "Events"
+    assert uids == ["u1", "u2"]
+    assert fields.location == "Office"
+    assert fields.clear == ("description",)
+
+
+def test_update_events_passes_single_exception_dates(tools, fake_service):
+    _run(
+        tools["update_events"].fn(
+            "Events",
+            ["event-1"],
+            add_exception_dates=["2026-07-27"],
+            remove_exception_dates=["2026-08-03"],
+        )
+    )
+    fields = _updated_event_fields(fake_service)
+    assert fields.add_exception_dates == ["2026-07-27"]
+    assert fields.remove_exception_dates == ["2026-08-03"]
+    assert fields.exception_dates is None
+
+
+# --- Short rows in listings ---
 
 
 def test_list_events_compacts_large_exdate_list(tools, fake_service):
     exdates_15 = [f"2026-08-{i:02d}" for i in range(1, 16)]
     fake_service.list_events.return_value = [
         {"uid": "e1", "exception_dates": exdates_15},
-        {"uid": "e2", "exception_dates": ["2026-08-01", "2026-08-02", "2026-08-03"]},
+        {"uid": "e2", "exception_dates": exdates_15[:10]},
         {"uid": "e3", "exception_dates": []},
         {"uid": "e4", "exception_dates": None},
     ]
     results = _run(tools["list_events"].fn(calendar_names=["Events"]))
-    assert results[0]["exception_dates"] == {
-        "count": 15,
-        "first": exdates_15[:5],
-        "note": "truncated - get the full list via get_event",
-    }
-    assert results[1]["exception_dates"] == ["2026-08-01", "2026-08-02", "2026-08-03"]
-    assert results[2]["exception_dates"] == []
-    assert results[3]["exception_dates"] is None
+    assert results[0]["exception_dates"] == {"count": 15, "first": exdates_15[:5]}
+    assert results[1]["exception_dates"] == exdates_15[:10]
+    assert results[2] == {"uid": "e3"}
+    assert results[3] == {"uid": "e4"}
 
-
-# --- Payload slimming (fields whitelist / compact mode) and default window ---
+    full = _run(
+        tools["list_events"].fn(calendar_names=["Events"], fields=["uid", "exception_dates"])
+    )
+    assert full[0]["exception_dates"] == exdates_15
 
 
 def test_fields_whitelists_track_the_keys_the_parsers_actually_produce():
@@ -1153,17 +1314,19 @@ def test_fields_whitelists_track_the_keys_the_parsers_actually_produce():
     """
     from icalendar import Event, Todo
 
-    from nextcloud_organizer_mcp.server import _EVENT_RESULT_KEYS, _TASK_RESULT_KEYS
+    from nextcloud_organizer_mcp.server import _EVENT_ROWS, _TASK_ROWS
 
     todo = Todo()
     todo.add("uid", "t1")
-    # "list"/"list_url" are stamped on by the client layer, not the parser.
-    assert set(mapping.parse_vtodo(todo)) | {"list", "list_url"} == set(_TASK_RESULT_KEYS)
+    # "list" and "nextcloud_link" are stamped on by the client layer, not the parser.
+    assert set(mapping.parse_vtodo(todo)) | {"list", "nextcloud_link"} == _TASK_ROWS.keys
 
     event = Event()
     event.add("uid", "e1")
-    # "calendar" likewise; "source_url" is stripped before list_events returns.
-    assert set(event_mapping.parse_vevent(event)) | {"calendar"} == set(_EVENT_RESULT_KEYS)
+    # "calendar" and "nextcloud_link" likewise.
+    assert set(event_mapping.parse_vevent(event)) | {"calendar", "nextcloud_link"} == (
+        _EVENT_ROWS.keys
+    )
 
 
 def _sample_event() -> dict:
@@ -1190,22 +1353,27 @@ def _sample_event() -> dict:
     }
 
 
-def test_list_events_compact_drops_empty_fields_and_truncates_description(tools, fake_service):
+def test_list_events_drops_empty_fields_and_truncates_description(tools, fake_service):
     fake_service.list_events.return_value = [_sample_event()]
-    (event,) = _run(tools["list_events"].fn(calendar_names=["Events"], compact=True))
+    (event,) = _run(tools["list_events"].fn(calendar_names=["Events"]))
     assert set(event) == {"uid", "title", "start", "end", "all_day", "description", "calendar"}
     assert event["all_day"] is False  # False is a value, not "empty"
-    assert event["description"].startswith("x" * 200 + "…")
-    assert "truncated, 250 characters total" in event["description"]
-    assert "get_event" in event["description"]
+    assert event["description"] == "x" * 200 + "… [cut, 250 characters, get_event returns all]"
 
 
-def test_list_events_compact_keeps_short_description_untouched(tools, fake_service):
+@pytest.mark.parametrize("text", ["short", "x" * 200])
+def test_list_events_keeps_short_description_untouched(tools, fake_service, text):
     event = _sample_event()
-    event["description"] = "short"
+    event["description"] = text
     fake_service.list_events.return_value = [event]
-    (result,) = _run(tools["list_events"].fn(calendar_names=["Events"], compact=True))
-    assert result["description"] == "short"
+    (result,) = _run(tools["list_events"].fn(calendar_names=["Events"]))
+    assert result["description"] == text
+
+
+def test_list_events_fields_returns_a_named_description_in_full(tools, fake_service):
+    fake_service.list_events.return_value = [_sample_event()]
+    (event,) = _run(tools["list_events"].fn(calendar_names=["Events"], fields=["description"]))
+    assert event == {"description": "x" * 250}
 
 
 def test_list_events_fields_whitelist_filters_keys(tools, fake_service):
@@ -1219,7 +1387,7 @@ def test_list_events_fields_whitelist_filters_keys(tools, fake_service):
 def test_list_events_fields_accepts_bare_string(tools, fake_service):
     # Same lenience as list_names: a single name instead of a list works.
     fake_service.list_events.return_value = [_sample_event()]
-    (event,) = _run(tools["list_events"].fn(calendar_names=["Events"], fields="uid"))
+    (event,) = _call_tool(tools["list_events"], calendar_names=["Events"], fields="uid")
     assert event == {"uid": "e1"}
 
 
@@ -1237,28 +1405,20 @@ def test_list_events_empty_fields_means_no_whitelist(tools, fake_service):
     nothing", which is never what a caller wants.
     """
     fake_service.list_events.return_value = [_sample_event()]
-    (event,) = _run(tools["list_events"].fn(calendar_names=["Events"], fields=[]))
-    assert event == _sample_event()
+    unset = _run(tools["list_events"].fn(calendar_names=["Events"]))
+    assert _run(tools["list_events"].fn(calendar_names=["Events"], fields=[])) == unset
 
 
-def test_list_events_compact_keeps_exdate_summary_dict(tools, fake_service):
-    """The >10-EXDATE summary is a dict, so `compact` must not prune it as "empty"."""
-    event = _sample_event()
-    event["exception_dates"] = [f"2026-08-{i:02d}" for i in range(1, 16)]
-    fake_service.list_events.return_value = [event]
-    (result,) = _run(tools["list_events"].fn(calendar_names=["Events"], compact=True))
-    assert result["exception_dates"]["count"] == 15
-
-
-def test_list_events_fields_combines_with_compact(tools, fake_service):
+def test_list_events_fields_do_not_bring_back_empty_values(tools, fake_service):
     fake_service.list_events.return_value = [_sample_event()]
     (event,) = _run(
-        tools["list_events"].fn(
-            calendar_names=["Events"], fields=["uid", "title", "location"], compact=True
-        )
+        tools["list_events"].fn(calendar_names=["Events"], fields=["uid", "title", "location"])
     )
-    # `location` is whitelisted but None, so compact still drops it.
+    # `location` is whitelisted but None, so it is still left out.
     assert event == {"uid": "e1", "title": "Meeting"}
+
+
+# --- The default window of list_events ---
 
 
 def _today() -> date:
@@ -1282,60 +1442,60 @@ def test_list_events_without_calendars_and_window_defaults_to_90_days(tools, fak
     _assert_default_window(kwargs, before)
 
 
-def test_list_events_default_window_not_applied_when_scoped(tools, fake_service):
+@pytest.mark.parametrize(
+    "scope",
+    [
+        {"calendar_names": ["Events"]},
+        {"start": "2026-07-01"},
+        {"end": "2026-07-31"},
+        {"linked_task": "task-1"},
+    ],
+)
+def test_list_events_default_window_not_applied_when_scoped(tools, fake_service, scope):
     fake_service.list_events.return_value = []
-    _run(tools["list_events"].fn(calendar_names=["Events"]))
+    _run(tools["list_events"].fn(**scope))
     _, kwargs = fake_service.list_events.call_args
-    assert kwargs["start"] is None and kwargs["end"] is None
-
-    fake_service.list_events.reset_mock()
-    _run(tools["list_events"].fn(start="2026-07-01"))
-    _, kwargs = fake_service.list_events.call_args
-    assert kwargs["start"] == "2026-07-01" and kwargs["end"] is None
-
-    fake_service.list_events.reset_mock()
-    _run(tools["list_events"].fn(end="2026-07-31"))
-    _, kwargs = fake_service.list_events.call_args
-    assert kwargs["start"] is None and kwargs["end"] == "2026-07-31"
+    assert kwargs["start"] == scope.get("start")
+    assert kwargs["end"] == scope.get("end")
 
 
 def test_list_events_cleanup_filters_do_not_disable_the_default_window(tools, fake_service):
     """A cleanup sweep narrows the default window rather than escaping it.
 
-    The `without_*`/`uid_regex` filters run client-side on whatever the query
-    returned, so a bare sweep only ever sees today ±90 days - phone-created
-    events older than that need `start`/`end` (or a calendar name) as well.
-    Pinned because "find every hand-made event" reads like it should scan
-    everything, and it does not.
+    The `missing` filter runs client-side on whatever the query returned, so a
+    bare sweep only ever sees today ±90 days - phone-created events older than
+    that need `start`/`end` (or a calendar name) as well. Pinned because "find
+    every hand-made event" reads like it should scan everything, and it does
+    not.
     """
     fake_service.list_events.return_value = []
     before = _today()
-    _run(tools["list_events"].fn(without_reminder=True, uid_regex="^[A-F0-9-]+$"))
+    _run(tools["list_events"].fn(missing=["reminders"], tag="x", search_text="y"))
     _, kwargs = fake_service.list_events.call_args
     _assert_default_window(kwargs, before)
-    assert kwargs["without_reminder"] is True and kwargs["uid_regex"] == "^[A-F0-9-]+$"
+    assert kwargs["missing"] == ["reminders"]
 
 
-def test_list_events_default_window_lets_unscoped_expansion_work(tools, fake_service):
-    """Unscoped expansion gets the default bounds; a named calendar still needs its own.
+@pytest.mark.parametrize(
+    ("arguments", "expand"),
+    [
+        ({"start": "2026-07-01", "end": "2026-07-31"}, True),
+        ({"start": "2026-07-01"}, False),
+        ({"end": "2026-07-31"}, False),
+        ({"calendar_names": ["Events"]}, False),
+        ({"linked_task": "task-1"}, False),
+    ],
+)
+def test_list_events_one_row_per_date_needs_start_and_end(tools, fake_service, arguments, expand):
+    """One row per date of a repeating event needs a bounded period.
 
-    `expand=True` without both bounds is refused one layer down
-    (`_collect_events`), so the default window is what makes a bare
-    `expand_recurrences=True` call viable at all. Naming a calendar is a
-    scoping decision and turns the default off, so that call still arrives
-    unbounded and is refused as before - pinned here so the asymmetry is a
-    choice rather than a surprise.
+    The default window of an unscoped call does not count: there the caller
+    named no period, so a repeating event stays one row.
     """
     fake_service.list_events.return_value = []
-    _run(tools["list_events"].fn(expand_recurrences=True))
+    _run(tools["list_events"].fn(**arguments))
     _, kwargs = fake_service.list_events.call_args
-    assert kwargs["expand"] is True
-    assert kwargs["start"] is not None and kwargs["end"] is not None
-
-    fake_service.list_events.reset_mock()
-    _run(tools["list_events"].fn(calendar_names=["Events"], expand_recurrences=True))
-    _, kwargs = fake_service.list_events.call_args
-    assert kwargs["start"] is None and kwargs["end"] is None
+    assert kwargs["expand"] is expand
 
 
 def _sample_task() -> dict:
@@ -1357,14 +1517,14 @@ def _sample_task() -> dict:
         "exception_dates": [],
         "recurrence_id": None,
         "series_uid": None,
+        "completed_date": None,
         "list": "Personal",
-        "list_url": "https://cloud.example.com/remote.php/dav/calendars/demo/personal/",
     }
 
 
-def test_list_tasks_compact_drops_empty_fields_and_list_url(tools, fake_service):
+def test_list_tasks_drops_empty_fields_and_truncates_notes(tools, fake_service):
     fake_service.list_tasks.return_value = [_sample_task()]
-    (task,) = _run(tools["list_tasks"].fn(list_names=["Personal"], compact=True))
+    (task,) = _run(tools["list_tasks"].fn(list_names=["Personal"]))
     assert set(task) == {
         "uid",
         "title",
@@ -1375,9 +1535,7 @@ def test_list_tasks_compact_drops_empty_fields_and_list_url(tools, fake_service)
         "list",
     }
     assert task["progress_percent"] == 0  # 0 is a value, not "empty"
-    assert task["notes"].startswith("n" * 200 + "…")
-    assert "truncated, 300 characters total" in task["notes"]
-    assert "get_task" in task["notes"]
+    assert task["notes"] == "n" * 200 + "… [cut, 300 characters, get_task returns all]"
 
 
 def test_list_tasks_fields_whitelist_filters_keys_and_validates(tools, fake_service):
@@ -1387,164 +1545,45 @@ def test_list_tasks_fields_whitelist_filters_keys_and_validates(tools, fake_serv
     )
     assert task == {"uid": "t1", "title": "Task", "due_date": "2026-07-20"}
 
+    (task,) = _run(tools["list_tasks"].fn(list_names=["Personal"], fields=["notes"]))
+    assert task == {"notes": "n" * 300}
+
     with pytest.raises(ToolError, match="Unknown fields entries: description"):
         _run(tools["list_tasks"].fn(list_names=["Personal"], fields=["description"]))
 
 
-def test_list_tasks_compact_keeps_list_url_when_whitelisted(tools, fake_service):
-    fake_service.list_tasks.return_value = [_sample_task()]
-    (task,) = _run(
-        tools["list_tasks"].fn(list_names=["Personal"], fields=["uid", "list_url"], compact=True)
-    )
-    assert task == {"uid": "t1", "list_url": _sample_task()["list_url"]}
-
-
 # --- Attendees (attendees) ---
 
+_EVENT = {"title": "Meeting", "start": "2026-07-20T14:00:00"}
 
-def test_create_event_passes_attendees_through(tools, fake_service):
-    fake_service.create_event.return_value = "new-uid"
-    attendees = [{"email": "a@example.com", "role": "optional"}]
-    _run(
-        tools["create_event"].fn(
-            calendar_name="Events",
-            title="Meeting",
-            start="2026-07-20T14:00:00",
-            attendees=attendees,
-        )
+
+def test_create_events_passes_attendees_through(tools, fake_service):
+    _call_tool(
+        tools["create_events"],
+        calendar_name="Events",
+        events=[{**_EVENT, "attendees": [{"email": "a@example.com", "role": "optional"}]}],
     )
-    (_, fields), _ = fake_service.create_event.call_args
-    assert fields.attendees == attendees
+    _, (fields,) = fake_service.create_events.call_args[0]
+    assert fields.attendees == [{"email": "a@example.com", "role": "optional", "rsvp": True}]
 
 
-def test_create_event_attendees_defaults_to_none(tools, fake_service):
-    fake_service.create_event.return_value = "new-uid"
-    _run(
-        tools["create_event"].fn(
-            calendar_name="Events", title="Meeting", start="2026-07-20T14:00:00"
-        )
-    )
-    (_, fields), _ = fake_service.create_event.call_args
+def test_create_events_attendees_defaults_to_none(tools, fake_service):
+    _call_tool(tools["create_events"], calendar_name="Events", events=[_EVENT])
+    _, (fields,) = fake_service.create_events.call_args[0]
     assert fields.attendees is None
 
 
-def test_update_event_passes_attendees_through(tools, fake_service):
+def test_update_events_passes_attendees_through(tools, fake_service):
     attendees = [{"email": "b@example.com"}]
-    _run(tools["update_event"].fn(calendar_name="Events", event_uid="event-1", attendees=attendees))
-    (_, _, fields), _ = fake_service.update_event.call_args
-    assert fields.attendees == attendees
-
-
-def test_update_event_can_clear_attendees(tools, fake_service):
-    _run(
-        tools["update_event"].fn(
-            calendar_name="Events", event_uid="event-1", clear_fields=["attendees"]
-        )
-    )
-    (_, _, fields), _ = fake_service.update_event.call_args
-    assert fields.clear == ("attendees",)
-
-
-def test_update_events_delegates(tools, fake_service):
-    expected_res = {
-        "calendar_name": "Events",
-        "succeeded": 2,
-        "failed": 0,
-        "results": [{"uid": "u1", "status": "ok"}, {"uid": "u2", "status": "ok"}],
-    }
-    fake_service.update_events.return_value = expected_res
-    res = _run(
-        tools["update_events"].fn(
-            calendar_name="Events",
-            event_uids=["u1", "u2"],
-            location="Office",
-            clear_fields=["description"],
-        )
-    )
-    assert res == expected_res
-    (cal_name, uids, fields), _ = fake_service.update_events.call_args
-    assert cal_name == "Events"
-    assert uids == ["u1", "u2"]
-    assert fields.location == "Office"
-    assert fields.clear == ("description",)
-
-
-def test_update_exdates_delegates(tools, fake_service):
-    fake_service.change_exdates.return_value = {
-        "calendar_name": "Events",
-        "succeeded": 2,
-        "failed": 0,
-        "results": [
-            {"uid": "u1", "status": "ok", "added": 1, "removed": 0, "total": 7, "skipped": []},
-            {
-                "uid": "u2",
-                "status": "ok",
-                "added": 0,
-                "removed": 0,
-                "total": 3,
-                "skipped": [{"value": "2026-07-27", "reason": "no occurrence"}],
-            },
-        ],
-    }
-
-    res = _run(
-        tools["update_exdates"].fn(
-            calendar_name="Events",
-            event_uids=["u1", "u2"],
-            add=["2026-07-27"],
-        )
-    )
-
-    # The envelope is `_batch_over_events`' own shape, passed straight through.
-    assert res["calendar_name"] == "Events"
-    assert (res["succeeded"], res["failed"]) == (2, 0)
-    assert res["results"][0] == {
-        "uid": "u1",
-        "status": "ok",
-        "added": 1,
-        "removed": 0,
-        "total": 7,
-        "skipped": [],
-    }
-    assert res["results"][1]["skipped"] == [{"value": "2026-07-27", "reason": "no occurrence"}]
-    args, _ = fake_service.change_exdates.call_args
-    assert args == ("Events", ["u1", "u2"], ["2026-07-27"], None, True)
-
-
-def test_update_exdates_passes_failed_entries_through(tools, fake_service):
-    fake_service.change_exdates.return_value = {
-        "calendar_name": "Events",
-        "succeeded": 0,
-        "failed": 1,
-        "results": [{"uid": "u1", "status": "error", "error": "Event 'u1' was not found."}],
-    }
-
-    res = _run(
-        tools["update_exdates"].fn(calendar_name="Events", event_uids=["u1"], remove=["2026-07-27"])
-    )
-
-    assert res["results"] == [
-        {"uid": "u1", "status": "error", "error": "Event 'u1' was not found."}
-    ]
-
-
-def test_delete_events_delegates(tools, fake_service):
-    expected_res = {
-        "calendar_name": "Events",
-        "succeeded": 2,
-        "failed": 0,
-        "results": [{"uid": "u1", "status": "ok"}, {"uid": "u2", "status": "ok"}],
-    }
-    fake_service.delete_events.return_value = expected_res
-    res = _run(tools["delete_events"].fn(calendar_name="Events", event_uids=["u1", "u2"]))
-    assert res == expected_res
-    fake_service.delete_events.assert_called_once_with("Events", ["u1", "u2"])
+    _run(tools["update_events"].fn("Events", ["event-1"], attendees=attendees))
+    assert _updated_event_fields(fake_service).attendees == attendees
 
 
 # --- respond_to_event ---
 
 
 def test_respond_to_event_delegates(tools, fake_service):
+    fake_service.respond_to_event.return_value = {"events": [{"uid": "event-1"}]}
     result = _run(
         tools["respond_to_event"].fn(
             calendar_name="Events",
@@ -1556,16 +1595,17 @@ def test_respond_to_event_delegates(tools, fake_service):
     fake_service.respond_to_event.assert_called_once_with(
         "Events", "event-1", "accepted", "I will be there"
     )
-    assert result == {"uid": "event-1", "response": "accepted"}
+    assert result == {"events": [{"uid": "event-1"}]}
 
 
-def test_respond_to_event_comment_defaults_to_none(tools, fake_service):
+@pytest.mark.parametrize("comment", [None, ""])
+def test_respond_to_event_comment_defaults_to_none(tools, fake_service, comment):
     _run(
         tools["respond_to_event"].fn(
-            calendar_name="Events", event_uid="event-1", response="cancelled"
+            calendar_name="Events", event_uid="event-1", response="declined", comment=comment
         )
     )
-    fake_service.respond_to_event.assert_called_once_with("Events", "event-1", "cancelled", None)
+    fake_service.respond_to_event.assert_called_once_with("Events", "event-1", "declined", None)
 
 
 def test_respond_to_event_not_an_attendee_becomes_clean_tool_error(tools, fake_service):
@@ -1612,79 +1652,71 @@ def test_get_free_busy_passes_user_through(tools, fake_service):
 
 
 def test_share_calendar_delegates(tools, fake_service):
-    fake_service.share_calendar.return_value = {
-        "calendar_name": "Private",
-        "recipient": "bob",
-        "write_access": True,
-    }
+    shared = {"name": "Private", "recipient": "bob", "write_access": True}
+    fake_service.share_calendar.return_value = shared
     result = _run(
         tools["share_calendar"].fn(calendar_name="Private", recipient="bob", write_access=True)
     )
     fake_service.share_calendar.assert_called_once_with("Private", "bob", False, True)
-    assert result == {"calendar_name": "Private", "recipient": "bob", "write_access": True}
+    assert result == shared
 
 
 def test_share_calendar_defaults_group_and_write_access_false(tools, fake_service):
-    fake_service.share_calendar.return_value = {
-        "calendar_name": "Private",
-        "recipient": "team",
-        "write_access": False,
-    }
+    fake_service.share_calendar.return_value = {"name": "Private"}
     _run(tools["share_calendar"].fn(calendar_name="Private", recipient="team"))
     fake_service.share_calendar.assert_called_once_with("Private", "team", False, False)
 
 
 def test_share_calendar_passes_group_through(tools, fake_service):
-    fake_service.share_calendar.return_value = {
-        "calendar_name": "Private",
-        "recipient": "team",
-        "write_access": False,
-    }
+    fake_service.share_calendar.return_value = {"name": "Private"}
     _run(tools["share_calendar"].fn(calendar_name="Private", recipient="team", group=True))
     fake_service.share_calendar.assert_called_once_with("Private", "team", True, False)
 
 
 def test_unshare_calendar_delegates(tools, fake_service):
+    fake_service.unshare_calendar.return_value = {"name": "Private", "recipient": "bob"}
     result = _run(
         tools["unshare_calendar"].fn(calendar_name="Private", recipient="bob", group=False)
     )
     fake_service.unshare_calendar.assert_called_once_with("Private", "bob", False)
-    assert result == {"calendar_name": "Private", "recipient": "bob"}
+    assert result == {"name": "Private", "recipient": "bob"}
 
 
 def test_list_calendar_shares_delegates(tools, fake_service):
-    fake_service.list_calendar_shares.return_value = [
-        {"recipient": "bob", "type": "user", "write_access": True, "status": "accepted"}
-    ]
+    shares = [{"recipient": "bob", "type": "user", "write_access": True, "status": "accepted"}]
+    fake_service.list_calendar_shares.return_value = shares
     result = _run(tools["list_calendar_shares"].fn(calendar_name="Private"))
     fake_service.list_calendar_shares.assert_called_once_with("Private")
-    assert result == [
-        {"recipient": "bob", "type": "user", "write_access": True, "status": "accepted"}
-    ]
+    assert result == shares
 
 
 # --- list_trash / restore_from_trash ---
 
+_TRASHED = {
+    "id": "42.ics",
+    "title": "Shopping",
+    "type": "task",
+    "list": "Personal",
+    "deleted_at": "2026-07-10T12:00:00+00:00",
+}
+
 
 def test_list_trash_delegates(tools, fake_service):
-    fake_service.list_trash.return_value = [
-        {
-            "id": "42.ics",
-            "title": "Shopping",
-            "type": "task",
-            "calendar": "personal",
-            "deleted_at": "2026-07-10T12:00:00+00:00",
-        }
-    ]
+    fake_service.list_trash.return_value = [{**_TRASHED, "calendar": None}]
     result = _run(tools["list_trash"].fn())
     fake_service.list_trash.assert_called_once_with()
-    assert result[0]["id"] == "42.ics"
+    assert result == [_TRASHED]
 
 
 def test_restore_from_trash_delegates(tools, fake_service):
-    result = _run(tools["restore_from_trash"].fn(id="42.ics"))
-    fake_service.restore_from_trash.assert_called_once_with("42.ics")
-    assert result == {"id": "42.ics"}
+    failed = [{"id": "43.ics", "error": "Not in the trash."}]
+    fake_service.restore_from_trash.return_value = {
+        "items": [{**_TRASHED, "calendar": None}],
+        "failed": failed,
+    }
+    result = _run(tools["restore_from_trash"].fn(ids=["42.ics", "43.ics"]))
+    fake_service.restore_from_trash.assert_called_once_with(["42.ics", "43.ics"])
+    assert result == {"items": [_TRASHED], "failed": failed}
 
 
 # --- export_calendar / import_ics ---
@@ -1692,7 +1724,7 @@ def test_restore_from_trash_delegates(tools, fake_service):
 
 def test_export_calendar_delegates(tools, fake_service):
     fake_service.export_calendar.return_value = {
-        "calendar_name": "Private",
+        "name": "Private",
         "ics": "BEGIN:VCALENDAR\nEND:VCALENDAR\n",
     }
     result = _run(tools["export_calendar"].fn(calendar_name="Private"))
@@ -1701,18 +1733,16 @@ def test_export_calendar_delegates(tools, fake_service):
 
 
 def test_import_ics_delegates(tools, fake_service):
-    fake_service.import_ics.return_value = {
-        "calendar_name": "Private",
-        "imported": 2,
-        "skipped": 1,
-    }
+    fake_service.import_ics.return_value = {"name": "Private", "imported": 2, "skipped": 1}
     ics_text = "BEGIN:VCALENDAR\nEND:VCALENDAR\n"
     result = _run(tools["import_ics"].fn(calendar_name="Private", ics=ics_text))
     fake_service.import_ics.assert_called_once_with("Private", ics_text)
-    assert result == {"calendar_name": "Private", "imported": 2, "skipped": 1}
+    assert result == {"name": "Private", "imported": 2, "skipped": 1}
 
 
 def test_link_task_to_event_defaults_to_time_block(tools, fake_service):
+    row = {"uid": "event-1", "linked_tasks": [{"uid": "task-1", "relation": "time_block"}]}
+    fake_service.link_task_to_event.return_value = {"events": [row]}
     result = _run(
         tools["link_task_to_event"].fn(
             list_name="Private",
@@ -1724,71 +1754,7 @@ def test_link_task_to_event_defaults_to_time_block(tools, fake_service):
     fake_service.link_task_to_event.assert_called_once_with(
         "Private", "task-1", "Events", "event-1", "time_block"
     )
-    assert result == {"task_uid": "task-1", "event_uid": "event-1", "relation": "time_block"}
-
-
-def test_list_events_for_task_delegates(tools, fake_service):
-    fake_service.list_events_for_task.return_value = [{"uid": "event-1", "calendar_name": "Events"}]
-    result = _run(tools["list_events_for_task"].fn(list_name="Private", task_uid="task-1"))
-    fake_service.list_events_for_task.assert_called_once_with(
-        "Private", "task-1", calendar_names=None
-    )
-    assert result == [{"uid": "event-1", "calendar_name": "Events"}]
-
-
-def test_list_events_for_task_passes_calendar_names_through(tools, fake_service):
-    fake_service.list_events_for_task.return_value = []
-    _run(
-        tools["list_events_for_task"].fn(
-            list_name="Private", task_uid="task-1", calendar_names=["Events"]
-        )
-    )
-    fake_service.list_events_for_task.assert_called_once_with(
-        "Private", "task-1", calendar_names=["Events"]
-    )
-
-
-def test_create_event_from_task_delegates(tools, fake_service):
-    fake_service.create_event_from_task.return_value = "event-uid"
-    result = _run(
-        tools["create_event_from_task"].fn(
-            list_name="Private",
-            task_uid="task-1",
-            calendar_name="Events",
-            duration_minutes=30,
-        )
-    )
-    fake_service.create_event_from_task.assert_called_once_with(
-        "Private", "task-1", "Events", None, 30, None, None, None, None
-    )
-    assert result == {"uid": "event-uid", "task_uid": "task-1"}
-
-
-def test_create_event_from_task_passes_new_fields(tools, fake_service):
-    fake_service.create_event_from_task.return_value = "event-uid"
-    _run(
-        tools["create_event_from_task"].fn(
-            list_name="Private",
-            task_uid="task-1",
-            calendar_name="Events",
-            start="2026-07-20T14:00:00",
-            end="2026-07-20T16:00:00",
-            description="",
-            reminders=["-PT30M"],
-            visibility="private",
-        )
-    )
-    fake_service.create_event_from_task.assert_called_once_with(
-        "Private",
-        "task-1",
-        "Events",
-        "2026-07-20T14:00:00",
-        None,
-        "2026-07-20T16:00:00",
-        "",
-        ["-PT30M"],
-        "private",
-    )
+    assert result == {"events": [row]}
 
 
 def test_get_agenda_delegates(tools, fake_service):
@@ -1798,6 +1764,19 @@ def test_get_agenda_delegates(tools, fake_service):
         "2026-07-20", calendar_names=None, list_names=None
     )
     assert result["date"] == "2026-07-20"
+
+
+def test_get_agenda_shortens_events_and_tasks(tools, fake_service):
+    fake_service.get_agenda.return_value = {
+        "date": "2026-07-20",
+        "events": [_sample_event()],
+        "tasks": [_sample_task()],
+    }
+    result = _run(tools["get_agenda"].fn(date="2026-07-20"))
+    (event,), (task,) = result["events"], result["tasks"]
+    assert "location" not in event and "parent_uid" not in task
+    assert event["description"].endswith("get_event returns all]")
+    assert task["notes"].endswith("get_task returns all]")
 
 
 def test_list_tags_delegates(tools, fake_service):
@@ -1816,13 +1795,13 @@ def test_calendar_not_found_becomes_clean_tool_error(tools, fake_service):
 def test_task_mcp_error_becomes_clean_tool_error(tools, fake_service):
     fake_service.list_tasks.side_effect = TaskListNotFoundError("Task list 'Foo' was not found.")
     with pytest.raises(ToolError, match="Foo"):
-        _run(tools["list_tasks"].fn("Foo"))
+        _run(tools["list_tasks"].fn(["Foo"]))
 
 
 def test_unexpected_error_does_not_leak_internals(tools, fake_service):
     fake_service.list_tasks.side_effect = RuntimeError("some internal detail")
     with pytest.raises(ToolError) as exc_info:
-        _run(tools["list_tasks"].fn("Personal"))
+        _run(tools["list_tasks"].fn(["Personal"]))
     assert "some internal detail" not in str(exc_info.value)
     assert "unexpected internal error" in str(exc_info.value)
 
@@ -1853,10 +1832,8 @@ def test_concurrent_tool_calls_do_not_block_each_other(tools, fake_service):
         priority=None,
         tag=None,
         search_text=None,
-        without_reminder=False,
-        without_visibility=False,
-        without_tags=False,
-        uid_regex=None,
+        missing=None,
+        completed_after=None,
     ):
         # Spelled out rather than (*args, **kwargs) on purpose: this is the
         # one place a test would notice the tool and the service drifting
@@ -1866,16 +1843,16 @@ def test_concurrent_tool_calls_do_not_block_each_other(tools, fake_service):
         return []
 
     fake_service.list_tasks.side_effect = blocking_list_tasks
-    fake_service.list_task_lists.return_value = [{"name": "Personal", "url": "https://x/"}]
+    fake_service.list_task_lists.return_value = [{"name": "Personal", "read_only": False}]
 
     async def scenario():
-        blocked_task = asyncio.create_task(tools["list_tasks"].fn("Personal"))
+        blocked_task = asyncio.create_task(tools["list_tasks"].fn(["Personal"]))
         # Wait until the blocking call has actually started running in its
         # worker thread, then race a second, independent tool call against it.
         await asyncio.to_thread(started.wait, 5)
 
         second_result = await asyncio.wait_for(tools["list_task_lists"].fn(), timeout=2)
-        assert second_result == [{"name": "Personal", "url": "https://x/"}]
+        assert second_result == [{"name": "Personal", "read_only": False}]
         assert not blocked_task.done()
 
         release.set()
@@ -2135,52 +2112,25 @@ def test_main_stdio_kwargs_are_accepted_by_fastmcp_run(stdio_settings):
 # dies client-side with "No approval received", which the server never sees.
 # ---------------------------------------------------------------------------
 
-#: Tools that only ever read. These must advertise readOnlyHint=True so clients
-#: can run them without an approval round-trip.
-READ_ONLY_TOOLS = {
-    "list_task_lists",
-    "list_tasks",
-    "get_task",
-    "list_calendars",
-    "list_events",
-    "get_event",
-    "list_events_for_task",
-    "get_agenda",
-    "list_tags",
-    "get_free_busy",
-    "list_calendar_shares",
-    "list_trash",
-    "export_calendar",
-    "list_notes",
-    "get_note",
-    "search_notes",
-}
-
 #: Tools that modify Nextcloud state in a way that is not trivially undone.
+#: complete_tasks is not among them: it adds state (and is not idempotent).
 DESTRUCTIVE_TOOLS = {
     "delete_task_list",
     "rename_task_list",
-    "update_task",
-    "complete_task",
-    "delete_task",
-    "move_task",
     "update_tasks",
-    "delete_tasks",
     "move_tasks",
+    "delete_tasks",
     "delete_calendar",
     "update_calendar",
-    "update_event",
-    "delete_event",
     "update_events",
-    "update_exdates",
+    "move_events",
     "delete_events",
-    "move_event",
     "respond_to_event",
     "unshare_calendar",
-    "update_note",
+    "update_notes",
     "replace_in_note",
     "update_note_section",
-    "delete_note",
+    "delete_notes",
 }
 
 
@@ -2271,12 +2221,10 @@ def test_tool_descriptions_are_the_full_docstring(tools):
         name for name, tool in tools.items() if tool.description != inspect.getdoc(tool.fn)
     ]
     assert not truncated, truncated
-    assert "Returns:" in (tools["list_events"].description or "")
+    assert "Returns one dict" in (tools["list_events"].description or "")
 
 
 # --- Nextcloud Files tools (opt-in via NEXTCLOUD_FILES_ALLOWED_PATHS) ---
-
-_FILE_TOOLS = {"list_files", "read_file", "search_files"}
 
 
 def test_file_tools_absent_without_allowed_paths(tools):
@@ -2334,3 +2282,33 @@ def test_build_server_creates_real_files_service_when_not_injected(
     )
     names = {tool.name for tool in asyncio.run(mcp.list_tools())}
     assert _FILE_TOOLS <= names
+
+
+# --- nextcloud_link (NEXTCLOUD_LINKS) ---
+
+
+@pytest.mark.parametrize("link_base", [None, "https://cloud.example.com"])
+def test_server_instructions_and_links_only_with_links_on(settings, link_base):
+    module = "nextcloud_organizer_mcp.server"
+    with (
+        patch(f"{module}.CalDavService") as caldav_service,
+        patch(f"{module}.NotesService") as notes_service,
+        patch(f"{module}.FilesService") as files_service,
+    ):
+        mcp = build_server(
+            replace(settings, files_allowed_paths=("/Schule",), link_base_url=link_base)
+        )
+
+    for service in (caldav_service, notes_service, files_service):
+        assert service.call_args.kwargs["link_base"] == link_base
+    if link_base is None:
+        assert mcp.instructions is None
+    else:
+        assert "nextcloud_link" in (mcp.instructions or "")
+
+
+def test_links_can_be_selected_with_fields(tools, fake_service):
+    link = "https://cloud.example.com/apps/tasks/x"
+    fake_service.list_tasks.return_value = [{"uid": "t1", "nextcloud_link": link}]
+    (task,) = _run(tools["list_tasks"].fn(fields=["nextcloud_link"]))
+    assert task == {"nextcloud_link": link}
