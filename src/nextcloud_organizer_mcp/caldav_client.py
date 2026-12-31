@@ -50,6 +50,7 @@ from .errors import (
     InvalidIcsDataError,
     InvalidTaskDataError,
     ObjectMoveError,
+    ReadOnlyCollectionError,
     TaskConflictError,
     TaskListAlreadyExistsError,
     TaskListNotFoundError,
@@ -270,6 +271,14 @@ def _translate(exc: Exception) -> TaskMcpError:
                 f"Nextcloud gave no answer to this request (HTTP {status}); it may or may "
                 "not have been carried out. This is usually a proxy in front of Nextcloud "
                 "rather than Nextcloud itself."
+            )
+        if status == 404 and isinstance(exc, caldav_error.PutError):
+            # Nextcloud hides a read-only share behind a 404 on writes. A
+            # collection deleted since it was cached answers the same way.
+            return ReadOnlyCollectionError(
+                "Nextcloud refused this change (HTTP 404), nothing was written. The calendar "
+                "or task list is probably shared with this account read-only, or it no "
+                "longer exists."
             )
         logger.warning("CalDAV request failed", exc_info=exc)
         return TaskMcpError("The CalDAV request failed on the Nextcloud server.")
@@ -550,11 +559,11 @@ def _trashbin_report_body() -> str:
 
 def _collection_props_propfind_body() -> str:
     """PROPFIND body requesting the per-collection properties this bridge
-    caches (resource type, display name, supported component set, color) for
-    every calendar in one Depth-1 request over the calendar-home-set.
+    caches (resource type, display name, supported component set, color,
+    privileges) for every calendar in one Depth-1 request over the calendar-home-set.
 
-    caldav's own Depth-1 listing (`CALENDAR_LIST_PROPS`) already fetches this
-    exact set but discards everything except the display name when it rebuilds
+    caldav's own Depth-1 listing (`CALENDAR_LIST_PROPS`) already fetches most
+    of this set but discards everything except the display name when it rebuilds
     its `Calendar` objects, so `get_supported_components()` and the
     calendar-color `get_properties()` each re-issue a PROPFIND *per calendar* -
     an O(N) round-trip cascade on every listing. Reading it once here and
@@ -570,6 +579,7 @@ def _collection_props_propfind_body() -> str:
     etree.SubElement(prop, _clark(_DAV_NS, "displayname"))
     etree.SubElement(prop, _clark(_CALDAV_NS, "supported-calendar-component-set"))
     etree.SubElement(prop, _clark(_ICAL_NS, "calendar-color"))
+    etree.SubElement(prop, _clark(_DAV_NS, "current-user-privilege-set"))
     return etree.tostring(root, xml_declaration=True, encoding="UTF-8").decode("utf-8")
 
 
@@ -604,6 +614,30 @@ def _parse_supported_components(prop_el: Any) -> set[str]:
             if name:
                 components.add(name)
     return components
+
+
+# Any one of these lets the account change the objects in a collection.
+# `write-properties` is deliberately absent: Nextcloud grants it on read-only
+# shares too, for the sharee's own display name and color.
+_WRITE_PRIVILEGES = frozenset({"all", "write", "write-content", "bind", "unbind"})
+
+
+def _parse_read_only(prop_el: Any) -> bool | None:
+    """Whether a `current-user-privilege-set` element grants no write access.
+
+    None when the server didn't report any privileges, so "unknown" is never
+    presented as "writable".
+    """
+    if prop_el is None:
+        return None
+    granted = {
+        _local_name(child.tag)
+        for privilege in prop_el.findall(_clark(_DAV_NS, "privilege"))
+        for child in privilege
+    }
+    if not granted:
+        return None
+    return not granted & _WRITE_PRIVILEGES
 
 
 def _iter_multistatus_responses(
@@ -1190,7 +1224,8 @@ class CalDavService:
 
     def _fetch_collection_meta(self) -> dict[str, dict[str, Any]]:
         """One Depth-1 PROPFIND over the calendar-home-set, parsed into
-        `{normalized href: {"components": set, "color": str|None}}`.
+        `{normalized href: {"components": set, "color": str|None,
+        "read_only": bool|None}}`.
 
         Best-effort: any failure (non-Nextcloud layout, transient error,
         unparseable response) yields an empty map rather than raising, so
@@ -1213,6 +1248,9 @@ class CalDavService:
                     ),
                     "color": (
                         color_el.text.strip() if color_el is not None and color_el.text else None
+                    ),
+                    "read_only": _parse_read_only(
+                        props.get(_clark(_DAV_NS, "current-user-privilege-set"))
                     ),
                 }
         except Exception:
@@ -1254,6 +1292,41 @@ class CalDavService:
 
     def _collection_meta_for(self, calendar: DAVCalendar) -> dict[str, Any] | None:
         return self._get_collection_meta().get(_normalize_collection_href(str(calendar.url)))
+
+    def _read_only(self, calendar: DAVCalendar) -> bool | None:
+        """True if this account may only read `calendar`, None if unknown."""
+        meta = self._collection_meta_for(calendar)
+        return meta["read_only"] if meta is not None else None
+
+    def _delete_object(self, obj: Any) -> None:
+        """DELETE one task/event, raising if the server kept it.
+
+        caldav's own `obj.delete()` counts a 404 as success ("gone either
+        way"). Nextcloud also answers 404 when it *refuses* to delete from a
+        read-only share, so that would report a deletion that never happened
+        (#107). Only a 404 costs the extra request to tell the two apart.
+        """
+        url = str(obj.url)
+        status = self._require_delete_answer(self._client.delete(url))
+        if status != 404:
+            return
+        if self._require_delete_answer(self._client.request(url, "GET")) == 404:
+            return
+        raise ReadOnlyCollectionError(
+            "Nextcloud refused to delete this (HTTP 404), it still exists. The calendar or "
+            "task list is probably shared with this account read-only."
+        )
+
+    @staticmethod
+    def _require_delete_answer(response: Any) -> int:
+        """The status of a request made while deleting, if it settles anything.
+
+        Raised in the "<status> <reason>" form `_dav_error_status` reads, so a
+        gateway error stays retryable in a batch.
+        """
+        if response.status in (200, 204, 404):
+            return response.status
+        raise caldav_error.DeleteError(f"{response.status} {response.reason or 'error'}")
 
     def _supported_components(self, calendar: DAVCalendar) -> set[str]:
         """`calendar`'s advertised component set, from the batched metadata.
@@ -1477,8 +1550,8 @@ class CalDavService:
     def _trashbin_restore_url(self) -> Any:
         return self._client.url.join(f"calendars/{self._username}/trashbin/restore/")
 
-    def list_task_lists(self) -> list[dict[str, str]]:
-        """Return all VTODO-supporting calendars on the account as {"name", "url"} dicts.
+    def list_task_lists(self) -> list[dict[str, Any]]:
+        """Return all VTODO-supporting calendars as {"name", "url", "read_only"} dicts.
 
         Event-only calendars (VEVENT, e.g. Nextcloud's default "Personal"
         calendar) are excluded - they live in the same DAV namespace but
@@ -1505,7 +1578,11 @@ class CalDavService:
                     )
 
             return [
-                {"name": name, "url": str(calendar.url)}
+                {
+                    "name": name,
+                    "url": str(calendar.url),
+                    "read_only": self._read_only(calendar),
+                }
                 for calendar, name in zip(calendars, names, strict=True)
             ]
 
@@ -1964,7 +2041,7 @@ class CalDavService:
 
             def op(calendar: DAVCalendar):
                 todo_obj = calendar.get_todo_by_uid(task_uid)
-                todo_obj.delete()
+                self._delete_object(todo_obj)
 
             try:
                 self._with_calendar(list_name, op)
@@ -2252,7 +2329,7 @@ class CalDavService:
 
         def operation(calendar: DAVCalendar, uid: str) -> None:
             _reject_occurrence_uid(uid)
-            calendar.get_todo_by_uid(uid).delete()
+            self._delete_object(calendar.get_todo_by_uid(uid))
 
         return self._batch_over_uids(_TASK_BATCH, list_name, task_uids, operation)
 
@@ -2358,7 +2435,8 @@ class CalDavService:
         return result
 
     def list_calendars(self) -> list[dict[str, Any]]:
-        """Return all VEVENT-supporting calendars as {"name", "url", "color", "components"}.
+        """Return all VEVENT-supporting calendars as {"name", "url", "color",
+        "components", "read_only"}.
 
         Task-only lists (VTODO) are excluded - `list_task_lists` is their
         counterpart. `components` reports the full advertised component set
@@ -2395,6 +2473,7 @@ class CalDavService:
                         "url": str(calendar.url),
                         "color": color,
                         "components": sorted(components),
+                        "read_only": self._read_only(calendar),
                     }
                 )
                 if sum(1 for entry in result if entry["name"] == name) == 1:
@@ -3035,7 +3114,7 @@ class CalDavService:
         """
 
         def operation(calendar: DAVCalendar, uid: str) -> None:
-            calendar.event_by_uid(uid).delete()
+            self._delete_object(calendar.event_by_uid(uid))
 
         return self._batch_over_events(calendar_name, event_uids, operation)
 
@@ -3045,7 +3124,7 @@ class CalDavService:
 
             def op(calendar: DAVCalendar):
                 event_obj = calendar.event_by_uid(event_uid)
-                event_obj.delete()
+                self._delete_object(event_obj)
 
             try:
                 self._with_collection(calendar_name, "VEVENT", op)
@@ -3296,6 +3375,14 @@ class CalDavService:
                         f"'{target_display}' (HTTP {status}); the move may or may not "
                         "have been carried out. Check both collections."
                     )
+                if status == 404:
+                    # The object was just read from the source, so this is
+                    # Nextcloud hiding a missing permission, not a missing object.
+                    raise ObjectMoveError(
+                        f"Nextcloud refused to move {kind_str} '{uid}' (HTTP 404), it is still in "
+                        f"'{source_display}'. '{source_display}' or '{target_display}' is "
+                        "probably shared with this account read-only."
+                    )
                 if status in (403, 405, 409, 501):
                     use_fallback = True
                 else:
@@ -3413,10 +3500,12 @@ class CalDavService:
                         )
 
                 try:
-                    obj.delete()
-                except TaskMcpError:
-                    raise
+                    self._delete_object(obj)
                 except Exception as del_exc:
+                    if isinstance(del_exc, TaskMcpError) and not isinstance(
+                        del_exc, ReadOnlyCollectionError
+                    ):
+                        raise
                     raise ObjectMoveError(
                         f"Copied {kind_str} '{uid}' to '{target_display}', but deleting the "
                         f"original from '{source_display}' failed - it now exists in both "

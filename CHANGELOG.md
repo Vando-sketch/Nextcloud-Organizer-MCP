@@ -9,6 +9,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- `list_calendars` and `list_task_lists` return `read_only`: `true` if this account
+  cannot change the entries in it, `null` if the server did not say (#107).
 - Read-only Nextcloud Files tools `list_files`, `read_file` (UTF-8 text) and
   `search_files` (by name, WebDAV `SEARCH`). Opt-in: they are only registered when
   `NEXTCLOUD_FILES_ALLOWED_PATHS` lists the folders they may see; every path is
@@ -58,6 +60,12 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- Deleting a task or event from a calendar shared read-only no longer reports
+  success (#107). Nextcloud refuses such a delete with HTTP 404, which was taken
+  for "already gone". `delete_task`, `delete_tasks`, `delete_event` and
+  `delete_events` now fail with an error saying the calendar is probably
+  read-only. Creating, updating and moving on such a calendar already failed and
+  now gives the same reason instead of a generic one.
 - Renewed access tokens now last `MCP_OAUTH_ACCESS_TOKEN_EXPIRY_SECONDS`
   (default 30 days) like the first one. Every renewal was cut to 1 hour, so
   connectors in Claude could show as expired soon after.

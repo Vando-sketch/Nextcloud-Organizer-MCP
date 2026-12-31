@@ -31,6 +31,8 @@ from nextcloud_organizer_mcp.errors import (
     InvalidEventDataError,
     InvalidIcsDataError,
     InvalidTaskDataError,
+    ObjectMoveError,
+    ReadOnlyCollectionError,
     TaskConflictError,
     TaskListAlreadyExistsError,
     TaskListNotFoundError,
@@ -67,7 +69,17 @@ def _make_calendar(
 @pytest.fixture
 def mock_dav_client():
     with patch("nextcloud_organizer_mcp.caldav_client.DAVClient") as mock_cls:
+        mock_cls.return_value.delete.return_value = _response(204)
         yield mock_cls
+
+
+def _response(status: int, reason: str = "") -> SimpleNamespace:
+    return SimpleNamespace(status=status, reason=reason)
+
+
+def assert_not_deleted(service: CalDavService, obj: Any) -> None:
+    deleted = [call.args[0] for call in service._client.delete.call_args_list]
+    assert str(obj.url) not in deleted
 
 
 @pytest.fixture(autouse=True)
@@ -127,8 +139,8 @@ def test_list_task_lists_returns_names_and_urls(service, principal):
     result = service.list_task_lists()
 
     assert result == [
-        {"name": "Personal", "url": "https://cloud.example.com/dav/personal/"},
-        {"name": "Work", "url": "https://cloud.example.com/dav/work/"},
+        {"name": "Personal", "url": "https://cloud.example.com/dav/personal/", "read_only": None},
+        {"name": "Work", "url": "https://cloud.example.com/dav/work/", "read_only": None},
     ]
 
 
@@ -1451,7 +1463,7 @@ def test_delete_task_calls_delete(service, principal):
 
     service.delete_task("Personal", "abc")
 
-    todo_obj.delete.assert_called_once()
+    service._client.delete.assert_called_once_with(str(todo_obj.url))
 
 
 def test_authorization_error_translated(service, mock_dav_client):
@@ -1848,7 +1860,9 @@ def test_list_task_lists_excludes_event_only_calendars(service, principal):
 
     result = service.list_task_lists()
 
-    assert result == [{"name": "Private", "url": "https://cloud.example.com/dav/private/"}]
+    assert result == [
+        {"name": "Private", "url": "https://cloud.example.com/dav/private/", "read_only": None}
+    ]
 
 
 def test_task_resolution_skips_event_calendar_with_same_name(service, principal):
@@ -1910,6 +1924,7 @@ def test_list_calendars_returns_color_and_components(service, principal):
             "url": "https://cloud.example.com/dav/events/",
             "color": "#00679e",
             "components": ["VEVENT"],
+            "read_only": None,
         }
     ]
 
@@ -2250,7 +2265,7 @@ def test_delete_event_deletes(service, principal):
 
     service.delete_event("Events", "event-1")
 
-    event_obj.delete.assert_called_once_with()
+    service._client.delete.assert_called_once_with(str(event_obj.url))
 
 
 # --- update_events and delete_events ---
@@ -2538,8 +2553,8 @@ def test_delete_events_all_succeed(service, principal):
             {"uid": "u2", "status": "ok"},
         ],
     }
-    obj1.delete.assert_called_once_with()
-    obj2.delete.assert_called_once_with()
+    service._client.delete.assert_any_call(str(obj1.url))
+    service._client.delete.assert_any_call(str(obj2.url))
 
 
 def test_delete_events_partial_failure(service, principal):
@@ -2565,7 +2580,7 @@ def test_delete_events_partial_failure(service, principal):
             {"uid": "u2", "status": "error", "error": "Event 'u2' was not found."},
         ],
     }
-    obj1.delete.assert_called_once_with()
+    service._client.delete.assert_called_once_with(str(obj1.url))
 
 
 def test_delete_events_deduplication(service, principal):
@@ -2578,7 +2593,7 @@ def test_delete_events_deduplication(service, principal):
 
     assert res["succeeded"] == 1
     assert len(res["results"]) == 1
-    obj1.delete.assert_called_once_with()
+    service._client.delete.assert_called_once_with(str(obj1.url))
 
 
 def test_delete_events_empty_uids_rejected(service):
@@ -2615,14 +2630,14 @@ def test_delete_events_stops_when_the_server_refuses_a_delete(service, principal
     obj1 = _make_event_obj()
     obj2 = _make_event_obj()
     event_cal = _make_calendar("Events", components=["VEVENT"])
-    obj1.delete.side_effect = caldav_error.ConsistencyError("server said no")
+    service._client.delete.side_effect = caldav_error.ConsistencyError("server said no")
     event_cal.event_by_uid.side_effect = lambda uid: obj1 if uid == "u1" else obj2
     principal.calendars.return_value = [event_cal]
 
     with pytest.raises(TaskMcpError):
         service.delete_events("Events", ["u1", "u2"])
 
-    obj2.delete.assert_not_called()
+    assert_not_deleted(service, obj2)
 
 
 # --- list_events ---
@@ -4443,7 +4458,11 @@ def test_list_task_lists_uses_batched_metadata_not_per_calendar_propfind(
 
     # Only the VTODO collection is returned, resolved from the batch.
     assert result == [
-        {"name": "Personal", "url": "https://cloud.example.com/dav/calendars/u/personal/"}
+        {
+            "name": "Personal",
+            "url": "https://cloud.example.com/dav/calendars/u/personal/",
+            "read_only": None,
+        }
     ]
     # The component support came from the single batched PROPFIND, not from a
     # per-calendar caldav lookup.
@@ -4470,6 +4489,7 @@ def test_list_calendars_reads_color_from_batched_metadata(service, principal, da
             "url": "https://cloud.example.com/dav/calendars/u/work/",
             "color": "#FF0000FF",
             "components": ["VEVENT"],
+            "read_only": None,
         }
     ]
     # Color came from the batch, not a per-calendar CalendarColor PROPFIND.
@@ -4528,6 +4548,7 @@ def test_supports_component_falls_back_when_calendar_absent_from_batch(
             "url": "https://other.example.com/dav/feeds/holidays/",
             "color": None,
             "components": ["VEVENT"],
+            "read_only": None,
         }
     ]
     stray.get_supported_components.assert_called()
@@ -4613,7 +4634,7 @@ def test_collection_renamed_server_side_stops_being_served_under_old_name_after_
     principal.calendars.return_value = [old]
 
     assert service.list_task_lists() == [
-        {"name": "CSGO", "url": "https://cloud.example.com/dav/csgo/"}
+        {"name": "CSGO", "url": "https://cloud.example.com/dav/csgo/", "read_only": None}
     ]
     assert principal.calendars.call_count == 1
 
@@ -4624,14 +4645,14 @@ def test_collection_renamed_server_side_stops_being_served_under_old_name_after_
     # Still inside the TTL window: the stale listing is reused.
     fake_now += caldav_client_module._COLLECTION_CACHE_TTL_SECONDS - 1
     assert service.list_task_lists() == [
-        {"name": "CSGO", "url": "https://cloud.example.com/dav/csgo/"}
+        {"name": "CSGO", "url": "https://cloud.example.com/dav/csgo/", "read_only": None}
     ]
     assert principal.calendars.call_count == 1
 
     # Past the TTL: the next access re-fetches and the rename is visible.
     fake_now += 2
     assert service.list_task_lists() == [
-        {"name": "Esports-Archive", "url": "https://cloud.example.com/dav/csgo/"}
+        {"name": "Esports-Archive", "url": "https://cloud.example.com/dav/csgo/", "read_only": None}
     ]
     assert principal.calendars.call_count == 2
 
@@ -5167,7 +5188,7 @@ def test_move_task_rejection_statuses_fallback(service, principal, mock_dav_clie
         "orphaned_subtask_links": [],
     }
     target.save_todo.assert_called_once()
-    todo_obj.delete.assert_called_once()
+    service._client.delete.assert_called_once_with(str(todo_obj.url))
 
 
 @pytest.mark.parametrize("status", [403, 405, 409, 501])
@@ -5204,7 +5225,7 @@ def test_move_event_rejection_statuses_fallback(service, principal, mock_dav_cli
         "method": "copied",
     }
     target.save_event.assert_called_once()
-    event_obj.delete.assert_called_once()
+    service._client.delete.assert_called_once_with(str(event_obj.url))
 
 
 def test_move_fallback_ordering_save_before_delete(service, principal, mock_dav_client):
@@ -5226,7 +5247,12 @@ def test_move_fallback_ordering_save_before_delete(service, principal, mock_dav_
 
     calls: list[str] = []
     target.save_todo.side_effect = lambda **kw: calls.append("save_todo")
-    todo_obj.delete.side_effect = lambda: calls.append("delete")
+
+    def record_delete(url: str) -> SimpleNamespace:
+        calls.append("delete")
+        return _response(204)
+
+    service._client.delete.side_effect = record_delete
 
     service.move_task("SourceList", "task1", "TargetList")
 
@@ -5254,7 +5280,7 @@ def test_move_fallback_write_fails_source_survives(service, principal, mock_dav_
     with pytest.raises(TaskMcpError, match="left untouched"):
         service.move_task("SourceList", "task1", "TargetList")
 
-    todo_obj.delete.assert_not_called()
+    assert_not_deleted(service, todo_obj)
 
 
 def test_move_fallback_delete_fails_names_both_collections(service, principal, mock_dav_client):
@@ -5269,7 +5295,7 @@ def test_move_fallback_delete_fails_names_both_collections(service, principal, m
     todo_obj = MagicMock()
     todo_obj.url = "https://cloud.example.com/dav/source/task1.ics"
     todo_obj.icalendar_instance = Calendar()
-    todo_obj.delete.side_effect = Exception("Delete failed")
+    service._client.delete.side_effect = Exception("Delete failed")
     source.get_todo_by_uid.return_value = todo_obj
 
     target.get_todo_by_uid.side_effect = [caldav_error.NotFoundError(), MagicMock()]
@@ -5648,7 +5674,7 @@ def test_move_falls_back_when_server_forbids_move(service, principal, mock_dav_c
 
     assert result["method"] == "copied"
     target.save_todo.assert_called_once()
-    todo_obj.delete.assert_called_once()
+    service._client.delete.assert_called_once_with(str(todo_obj.url))
 
 
 def test_move_rejects_bad_credentials_instead_of_copying(service, principal, mock_dav_client):
@@ -5673,7 +5699,7 @@ def test_move_rejects_bad_credentials_instead_of_copying(service, principal, moc
         service.move_task("SourceList", "task1", "TargetList")
 
     target.save_todo.assert_not_called()
-    todo_obj.delete.assert_not_called()
+    assert_not_deleted(service, todo_obj)
 
 
 def test_move_fallback_keeps_original_when_copy_cannot_be_verified(
@@ -5705,7 +5731,7 @@ def test_move_fallback_keeps_original_when_copy_cannot_be_verified(
         service.move_task("SourceList", "task1", "TargetList")
 
     target.save_todo.assert_called_once()
-    todo_obj.delete.assert_not_called()
+    assert_not_deleted(service, todo_obj)
 
 
 def _recurring_event_vcal(*, with_override: bool) -> Calendar:
@@ -5771,7 +5797,7 @@ def test_move_fallback_keeps_original_when_override_instance_is_missing(
     assert "SourceCalendar" in msg
     assert "TargetCalendar" in msg
     target.save_event.assert_called_once()
-    event_obj.delete.assert_not_called()
+    assert_not_deleted(service, event_obj)
 
 
 def test_move_fallback_deletes_original_when_all_instances_arrived(
@@ -5793,7 +5819,7 @@ def test_move_fallback_deletes_original_when_all_instances_arrived(
     result = service.move_event("SourceCalendar", "series-1", "TargetCalendar")
 
     assert result["method"] == "copied"
-    event_obj.delete.assert_called_once()
+    service._client.delete.assert_called_once_with(str(event_obj.url))
 
 
 def test_move_transport_failure_during_move_touches_nothing(service, principal, mock_dav_client):
@@ -5821,7 +5847,7 @@ def test_move_transport_failure_during_move_touches_nothing(service, principal, 
         service.move_task("SourceList", "task1", "TargetList")
 
     target.save_todo.assert_not_called()
-    todo_obj.delete.assert_not_called()
+    assert_not_deleted(service, todo_obj)
 
 
 def test_move_fallback_write_is_guarded_against_overwriting(service, principal, mock_dav_client):
@@ -5865,7 +5891,7 @@ def test_move_fallback_write_clash_keeps_original(service, principal, mock_dav_c
     msg = str(exc_info.value)
     assert "already exists" in msg
     assert "left untouched" in msg
-    event_obj.delete.assert_not_called()
+    assert_not_deleted(service, event_obj)
 
 
 def test_move_fallback_accepts_server_normalized_recurrence_id(service, principal, mock_dav_client):
@@ -5907,7 +5933,7 @@ def test_move_fallback_accepts_server_normalized_recurrence_id(service, principa
     result = service.move_event("SourceCalendar", "series-1", "TargetCalendar")
 
     assert result["method"] == "copied"
-    event_obj.delete.assert_called_once()
+    service._client.delete.assert_called_once_with(str(event_obj.url))
 
 
 def test_move_fallback_keeps_original_when_copy_holds_no_component(
@@ -5929,7 +5955,7 @@ def test_move_fallback_keeps_original_when_copy_holds_no_component(
     with pytest.raises(TaskMcpError, match="2 of 2 instances are missing"):
         service.move_event("SourceCalendar", "series-1", "TargetCalendar")
 
-    event_obj.delete.assert_not_called()
+    assert_not_deleted(service, event_obj)
 
 
 def test_move_fallback_keeps_original_when_copy_is_unreadable(service, principal, mock_dav_client):
@@ -5949,7 +5975,7 @@ def test_move_fallback_keeps_original_when_copy_is_unreadable(service, principal
     with pytest.raises(TaskMcpError, match="1 of 1 instances are missing"):
         service.move_event("SourceCalendar", "series-1", "TargetCalendar")
 
-    event_obj.delete.assert_not_called()
+    assert_not_deleted(service, event_obj)
 
 
 def test_move_fallback_detects_a_dropped_duplicate_instance(service, principal, mock_dav_client):
@@ -5976,7 +6002,7 @@ def test_move_fallback_detects_a_dropped_duplicate_instance(service, principal, 
     with pytest.raises(TaskMcpError, match="1 of 3 instances are missing"):
         service.move_event("SourceCalendar", "series-1", "TargetCalendar")
 
-    event_obj.delete.assert_not_called()
+    assert_not_deleted(service, event_obj)
 
 
 def test_move_fallback_keeps_original_when_source_cannot_be_reread(
@@ -6001,7 +6027,7 @@ def test_move_fallback_keeps_original_when_source_cannot_be_reread(
     with pytest.raises(TaskMcpError, match="could not re-read"):
         service.move_event("SourceCalendar", "series-1", "TargetCalendar")
 
-    event_obj.delete.assert_not_called()
+    assert_not_deleted(service, event_obj)
 
 
 def test_move_fallback_reports_unreadable_source_before_writing(
@@ -6022,7 +6048,7 @@ def test_move_fallback_reports_unreadable_source_before_writing(
         service.move_event("SourceCalendar", "series-1", "TargetCalendar")
 
     target.save_event.assert_not_called()
-    event_obj.delete.assert_not_called()
+    assert_not_deleted(service, event_obj)
 
 
 # ======================================================================
@@ -6369,7 +6395,7 @@ def test_move_task_applies_hierarchy_after_the_copy_fallback_too(
 
     assert result["method"] == "copied"
     assert result["hierarchy"] == "set"
-    todo_obj.delete.assert_called_once()
+    service._client.delete.assert_called_once_with(str(todo_obj.url))
     copied.save.assert_called_once()
     assert str(copied_todo.get("related-to")) == "new-parent"
 
@@ -7072,7 +7098,7 @@ def test_delete_tasks_all_succeed(service, principal):
         "results": [{"uid": "t1", "status": "ok"}, {"uid": "t2", "status": "ok"}],
     }
     for obj in objs.values():
-        obj.delete.assert_called_once()
+        service._client.delete.assert_any_call(str(obj.url))
 
 
 def test_delete_tasks_partial_failure(service, principal):
@@ -7091,7 +7117,7 @@ def test_delete_tasks_partial_failure(service, principal):
 
     assert (res["succeeded"], res["failed"]) == (1, 1)
     assert res["results"][0]["error"] == "Task 't1' was not found."
-    objs["t2"].delete.assert_called_once()
+    service._client.delete.assert_called_once_with(str(objs["t2"].url))
 
 
 def test_delete_tasks_deduplicates_uids(service, principal):
@@ -7101,7 +7127,7 @@ def test_delete_tasks_deduplicates_uids(service, principal):
     res = service.delete_tasks("Personal", ["t1", "t1"])
 
     assert res["results"] == [{"uid": "t1", "status": "ok"}]
-    objs["t1"].delete.assert_called_once()
+    service._client.delete.assert_called_once_with(str(objs["t1"].url))
 
 
 def test_delete_tasks_empty_uids_rejected(service):
@@ -7117,13 +7143,13 @@ def test_delete_tasks_over_the_uid_limit_rejected(service):
 def test_delete_tasks_stops_when_the_server_refuses_a_delete(service, principal):
     """Unlike an unknown UID, a refused DELETE says nothing about this one task."""
     objs = {"t1": _task_obj("t1"), "t2": _task_obj("t2")}
-    objs["t1"].delete.side_effect = caldav_error.ConsistencyError("server said no")
+    service._client.delete.side_effect = caldav_error.ConsistencyError("server said no")
     principal.calendars.return_value = [_task_list_with(objs)]
 
     with pytest.raises(TaskMcpError):
         service.delete_tasks("Personal", ["t1", "t2"])
 
-    objs["t2"].delete.assert_not_called()
+    assert_not_deleted(service, objs["t2"])
 
 
 def _move_responder(*move_statuses: int):
@@ -7314,7 +7340,7 @@ def test_move_tasks_falls_back_to_copying_when_the_server_refuses_move(
 
     assert res["results"][0]["method"] == "copied"
     target.save_todo.assert_called_once()
-    obj.delete.assert_called_once()
+    service._client.delete.assert_called_once_with(str(obj.url))
 
 
 def test_move_tasks_auth_failure_aborts_the_batch(service, principal, mock_dav_client):
@@ -7442,7 +7468,7 @@ def test_a_copy_that_got_no_answer_is_not_retried_and_says_so(
     assert "may or may not have arrived" in error
     assert "was kept" in error
     target.save_todo.assert_called_once()
-    obj.delete.assert_not_called()
+    assert_not_deleted(service, obj)
 
 
 def test_a_copy_the_server_plainly_refused_still_says_the_original_is_safe(
@@ -7458,7 +7484,7 @@ def test_a_copy_the_server_plainly_refused_still_says_the_original_is_safe(
     res = service.move_tasks("MCP-World", ["t1"], "Archiv")
 
     assert "left untouched" in res["results"][0]["error"]
-    obj.delete.assert_not_called()
+    assert_not_deleted(service, obj)
 
 
 def test_move_tasks_stops_on_a_call_scoped_failure_instead_of_repeating_it(
@@ -8236,7 +8262,7 @@ def test_move_rejected_with_an_unexpected_status_does_not_fall_back_to_copying(
         service.move_task("SourceList", "task1", "TargetList")
 
     target.save_todo.assert_not_called()
-    source.get_todo_by_uid.return_value.delete.assert_not_called()
+    assert_not_deleted(service, source.get_todo_by_uid.return_value)
 
 
 def test_move_fallback_translates_a_failing_target_precheck(service, principal, mock_dav_client):
@@ -8247,7 +8273,7 @@ def test_move_fallback_translates_a_failing_target_precheck(service, principal, 
         service.move_task("SourceList", "task1", "TargetList")
 
     target.save_todo.assert_not_called()
-    todo_obj.delete.assert_not_called()
+    assert_not_deleted(service, todo_obj)
 
 
 def test_move_fallback_reraises_a_clean_error_from_the_target_precheck(
@@ -8260,7 +8286,7 @@ def test_move_fallback_reraises_a_clean_error_from_the_target_precheck(
         service.move_task("SourceList", "task1", "TargetList")
 
     target.save_todo.assert_not_called()
-    todo_obj.delete.assert_not_called()
+    assert_not_deleted(service, todo_obj)
 
 
 def test_move_fallback_reraises_a_clean_error_from_the_copy_write(
@@ -8273,7 +8299,7 @@ def test_move_fallback_reraises_a_clean_error_from_the_copy_write(
     with pytest.raises(AuthenticationFailedError):
         service.move_task("SourceList", "task1", "TargetList")
 
-    todo_obj.delete.assert_not_called()
+    assert_not_deleted(service, todo_obj)
 
 
 def test_move_fallback_reraises_a_clean_error_from_the_read_back(
@@ -8288,7 +8314,7 @@ def test_move_fallback_reraises_a_clean_error_from_the_read_back(
     with pytest.raises(AuthenticationFailedError):
         service.move_task("SourceList", "task1", "TargetList")
 
-    todo_obj.delete.assert_not_called()
+    assert_not_deleted(service, todo_obj)
 
 
 def test_move_fallback_reraises_a_clean_error_from_deleting_the_original(
@@ -8296,7 +8322,7 @@ def test_move_fallback_reraises_a_clean_error_from_deleting_the_original(
 ):
     _, target, todo_obj = _copy_fallback_move(principal, mock_dav_client)
     target.get_todo_by_uid.side_effect = [caldav_error.NotFoundError(), MagicMock()]
-    todo_obj.delete.side_effect = AuthenticationFailedError("no")
+    service._client.delete.side_effect = AuthenticationFailedError("no")
 
     with pytest.raises(AuthenticationFailedError):
         service.move_task("SourceList", "task1", "TargetList")
@@ -8383,3 +8409,164 @@ def test_import_ics_reraises_a_clean_error_from_a_save(service, principal):
 
     with pytest.raises(ConnectionFailedError):
         service.import_ics("Events", _ICS_WITH_TZ.format(uid="e1", summary="One"))
+
+
+# ======================================================================
+# Read-only shares (#107)
+#
+# Nextcloud answers a write to a calendar shared without write access with
+# 404, not 403, and caldav's own delete() takes a 404 for success.
+# ======================================================================
+
+_PRIVILEGES_XML = """<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:">
+  <d:response>
+    <d:href>/dav/calendars/u/work/</d:href>
+    <d:propstat>
+      <d:prop>{privileges}</d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>
+"""
+
+
+def _refuse_deletes(dav_client: MagicMock, *, still_there: bool = True) -> None:
+    """Answer DELETE with 404, and the follow-up GET with 200 or 404."""
+    dav_client.delete.return_value = _response(404, "Not Found")
+    dav_client.request.return_value = _response(200 if still_there else 404)
+
+
+def _shared_calendar(principal: MagicMock) -> MagicMock:
+    calendar = _make_calendar("Shared", components=["VEVENT", "VTODO"])
+    calendar.event_by_uid.side_effect = lambda uid: _make_event_obj()
+    calendar.get_todo_by_uid.side_effect = lambda uid: MagicMock()
+    principal.calendars.return_value = [calendar]
+    return calendar
+
+
+@pytest.mark.parametrize(
+    "delete",
+    [
+        lambda service: service.delete_event("Shared", "u1"),
+        lambda service: service.delete_events("Shared", ["u1", "u2"]),
+        lambda service: service.delete_task("Shared", "u1"),
+        lambda service: service.delete_tasks("Shared", ["u1", "u2"]),
+    ],
+    ids=["delete_event", "delete_events", "delete_task", "delete_tasks"],
+)
+def test_refused_delete_is_reported_not_counted_as_success(service, principal, dav_client, delete):
+    _shared_calendar(principal)
+    _refuse_deletes(dav_client)
+
+    with pytest.raises(ReadOnlyCollectionError, match="still exists.*read-only"):
+        delete(service)
+
+    # A batch stops there: every further UID would be refused the same way.
+    dav_client.delete.assert_called_once()
+
+
+def test_delete_404_for_an_object_that_is_really_gone_succeeds(service, principal, dav_client):
+    """Someone else deleted it between the lookup and the DELETE."""
+    _shared_calendar(principal)
+    _refuse_deletes(dav_client, still_there=False)
+
+    service.delete_event("Shared", "u1")
+
+    assert dav_client.request.call_args.args[1] == "GET"
+
+
+def test_accepted_delete_costs_no_extra_request(service, principal, dav_client):
+    _shared_calendar(principal)
+
+    service.delete_event("Shared", "u1")
+
+    assert "GET" not in [call.args[1] for call in dav_client.request.call_args_list]
+
+
+def test_delete_is_not_reported_as_done_when_the_check_gets_no_answer(
+    service, principal, dav_client
+):
+    _shared_calendar(principal)
+    _refuse_deletes(dav_client)
+    dav_client.request.return_value = _response(502, "Bad Gateway")
+
+    with pytest.raises(TransientServerError):
+        service.delete_event("Shared", "u1")
+
+
+def test_batch_delete_retries_a_gateway_error(service, principal, dav_client):
+    _shared_calendar(principal)
+    dav_client.delete.side_effect = [_response(502, "Bad Gateway"), _response(204)]
+
+    result = service.delete_events("Shared", ["u1"])
+
+    assert result["succeeded"] == 1
+    assert dav_client.delete.call_count == 2
+
+
+def test_refused_write_names_the_read_only_share(service, principal):
+    calendar = _shared_calendar(principal)
+    calendar.save_event.side_effect = caldav_error.PutError("404 Not Found\n\n<xml/>")
+
+    with pytest.raises(ReadOnlyCollectionError, match="nothing was written.*read-only"):
+        service.create_event(
+            "Shared", event_mapping.EventFields(title="New", start="2027-01-10T10:00:00")
+        )
+
+
+@pytest.mark.parametrize("move_status", [404, 403])
+def test_refused_move_says_where_the_task_is(service, principal, dav_client, move_status):
+    """404 is Nextcloud's refusal; 403 takes the copy route, whose delete is refused."""
+    source, target, todo_obj = _move_fixture(principal)
+    dav_client.delete.return_value = _response(404, "Not Found")
+    dav_client.request.side_effect = lambda url, method, *args: _response(
+        {"MOVE": move_status, "GET": 200}.get(method, 404)
+    )
+
+    with pytest.raises(ObjectMoveError) as exc_info:
+        service.move_task("Source", "task1", "Target")
+
+    if move_status == 404:
+        assert "still in 'Source'" in str(exc_info.value)
+        target.save_todo.assert_not_called()
+        dav_client.delete.assert_not_called()
+    else:
+        assert "exists in both" in str(exc_info.value)
+
+
+def _move_fixture(principal: MagicMock) -> tuple[MagicMock, MagicMock, MagicMock]:
+    source = _make_calendar("Source", url="https://cloud.example.com/dav/source/")
+    target = _make_calendar("Target", url="https://cloud.example.com/dav/target/")
+    principal.calendars.return_value = [source, target]
+    todo_obj = MagicMock()
+    todo_obj.url = "https://cloud.example.com/dav/source/task1.ics"
+    todo_obj.icalendar_instance = Calendar()
+    source.get_todo_by_uid.return_value = todo_obj
+    target.get_todo_by_uid.side_effect = [caldav_error.NotFoundError(), MagicMock()]
+    return source, target, todo_obj
+
+
+@pytest.mark.parametrize(
+    ("granted", "expected"),
+    [
+        # What Nextcloud 35 reports for a read-only share: it does include
+        # write-properties, which covers only the sharee's own name and color.
+        (["read", "read-acl", "write-properties"], True),
+        (["read", "write", "write-content", "write-properties", "bind", "unbind"], False),
+        (["all"], False),
+        ([], None),
+    ],
+)
+def test_list_calendars_reports_read_only(service, principal, dav_client, granted, expected):
+    _, work = _personal_and_work()
+    principal.calendars.return_value = [work]
+    privileges = "".join(f"<d:privilege><d:{name}/></d:privilege>" for name in granted)
+    dav_client.request.return_value = _dav_response(
+        207,
+        _PRIVILEGES_XML.format(
+            privileges=f"<d:current-user-privilege-set>{privileges}</d:current-user-privilege-set>"
+        ),
+    )
+
+    assert service.list_calendars()[0]["read_only"] is expected

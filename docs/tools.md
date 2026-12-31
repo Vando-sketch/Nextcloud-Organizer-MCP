@@ -55,10 +55,13 @@ No parameters. Returns every VTODO-supporting calendar (task list) on the accoun
 
 ```json
 [
-  {"name": "Private", "url": "https://cloud.example.com/remote.php/dav/calendars/demo/private/"},
-  {"name": "Work", "url": "https://cloud.example.com/remote.php/dav/calendars/demo/work/"}
+  {"name": "Private", "url": "https://cloud.example.com/remote.php/dav/calendars/demo/private/", "read_only": false},
+  {"name": "Work", "url": "https://cloud.example.com/remote.php/dav/calendars/demo/work/", "read_only": false}
 ]
 ```
+
+`read_only` is `true` when this account cannot change the tasks in it, typically a list
+shared without write access, and `null` when the server did not say.
 
 Note: Nextcloud keeps task lists and event calendars in the same CalDAV
 namespace. Event-only calendars (e.g. the default "Personal" calendar) are
@@ -815,10 +818,15 @@ No parameters. Returns every VEVENT-supporting calendar:
     "name": "Personal",
     "url": "https://cloud.example.com/remote.php/dav/calendars/demo/personal/",
     "color": "#00679e",
-    "components": ["VEVENT"]
+    "components": ["VEVENT"],
+    "read_only": false
   }
 ]
 ```
+
+`read_only` is `true` when this account cannot change the events in it (a share without
+write access, or a generated calendar such as "Contact birthdays"), and `null` when the
+server did not say.
 
 ### `create_calendar(display_name, color=None)`
 
@@ -1917,6 +1925,10 @@ All failures come back as short, single-line MCP tool errors, for example:
 - `Calendar 'Events' was not found.` — typo in the calendar name, or the calendar
   supports no VEVENTs; call `list_calendars` to see valid names.
 - `Event 'abc-123' was not found.` — stale or wrong event UID.
+- `Nextcloud refused to delete this (HTTP 404), it still exists. The calendar or task
+  list is probably shared with this account read-only.` — nothing was deleted; check
+  `read_only` in `list_calendars`/`list_task_lists`. Creating or updating an entry there
+  fails with a similar message.
 - `A calendar named 'Events' already exists.`
 - `color must look like '#RRGGBB' (or '#RRGGBBAA'), got 'red'.`
 - `Could not parse recurrence 'every Monday' as an RFC 5545 RRULE (e.g. 'FREQ=WEEKLY;BYDAY=MO').`
