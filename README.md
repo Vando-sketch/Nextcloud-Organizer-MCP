@@ -12,7 +12,7 @@
 <p align="center">
   <a href="https://pypi.org/project/nextcloud-organizer-mcp/"><img alt="PyPI" src="https://img.shields.io/pypi/v/nextcloud-organizer-mcp"></a>
   <a href="https://github.com/Vando-sketch/Nextcloud-Organizer-MCP/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Vando-sketch/Nextcloud-Organizer-MCP/actions/workflows/ci.yml/badge.svg"></a>
-  <img alt="Python 3.10+" src="https://img.shields.io/pypi/pyversions/nextcloud-organizer-mcp">
+  <img alt="Python 3.11+" src="https://img.shields.io/pypi/pyversions/nextcloud-organizer-mcp">
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-blue"></a>
 </p>
 
@@ -84,7 +84,7 @@ defaults to `claude.ai` and `claude.com`; other clients need
 
 ## Quick start
 
-Requires Python 3.10+ and a Nextcloud with the Calendar/Tasks and Notes apps.
+Requires Python 3.11+ and a Nextcloud with the Calendar/Tasks and Notes apps.
 
 ```bash
 uv tool install nextcloud-organizer-mcp   # or: pipx install nextcloud-organizer-mcp

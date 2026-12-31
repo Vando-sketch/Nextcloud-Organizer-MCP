@@ -4,13 +4,13 @@ version = "0.2.2"
 description = "MCP server for managing Nextcloud tasks, calendars and notes via natural language"
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [{ name = "Vando" }]
 classifiers = [
     "Development Status :: 4 - Beta",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Topic :: Office/Business :: Scheduling",
@@ -35,12 +35,14 @@ dependencies = [
     # of silently stored. icalendar parses recurrence rules but never evaluates
     # them.
     "python-dateutil>=2.8",
-    # Security floors for indirect dependencies (via fastmcp), so a fresh
+    # Security floors for indirect dependencies, so a fresh
     # install can never resolve a version with a known advisory:
     # anyio < 4.14.2 (TLS host name spoofing, process group handling) and
     # cryptography < 50 (PKCS#7 Bleichenbacher oracle).
     "anyio>=4.14.2",
     "cryptography>=50.0.0",
+    # dnspython < 2.9.2 (CPU and memory exhaustion), via caldav and fastmcp.
+    "dnspython>=2.9.2",
 ]
 
 [project.urls]
@@ -82,13 +84,15 @@ packages = ["src/nextcloud_organizer_mcp"]
 
 [tool.ruff]
 line-length = 100
-target-version = "py310"
+target-version = "py311"
 # Vendored verbatim from https://github.com/crumrine/fastmcp-personal-auth -
 # excluded from lint/format so it stays diffable against upstream.
 extend-exclude = ["src/nextcloud_organizer_mcp/personal_auth.py"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
+# `timezone.utc` is used throughout; `datetime.UTC` is only another name for it.
+ignore = ["UP017"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -100,7 +104,7 @@ testpaths = ["tests"]
 omit = ["src/nextcloud_organizer_mcp/personal_auth.py"]
 
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.11"
 check_untyped_defs = true
 warn_unused_ignores = true
 no_implicit_optional = true
