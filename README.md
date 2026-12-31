@@ -173,6 +173,10 @@ needs its domain in `MCP_OAUTH_ALLOWED_REDIRECT_DOMAINS`. If you try one, please
 [issue 67](https://github.com/Vando-sketch/Nextcloud-Organizer-MCP/issues/67). The
 [verification record](https://github.com/Vando-sketch/Nextcloud-Organizer-MCP/blob/main/docs/deployment-verification.md) says what was tested and how.
 
+**Do you use this server?** It sends no usage data, so we only know if you tell us. A short
+comment on [how you use it](https://github.com/Vando-sketch/Nextcloud-Organizer-MCP/discussions/119)
+helps us decide what to work on next.
+
 ## Documentation
 
 - [Setup guide](https://github.com/Vando-sketch/Nextcloud-Organizer-MCP/blob/main/docs/deployment.md): the three ways to run the server, connecting Claude, updates, logins
